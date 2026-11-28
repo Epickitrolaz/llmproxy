@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import os
 from pathlib import Path
@@ -52,13 +53,46 @@ if _cors_origins:
         allow_headers=["*"],
     )
 
+_usage_sampler_task = None
+
+
+async def _usage_sampler_loop() -> None:
+    """Periodically sample metered percentage pools so the XY graph builds history."""
+    from llmproxy.dashboard.router import collect_all_usage_pools
+
+    try:
+        await asyncio.sleep(20.0)
+        while True:
+            try:
+                await collect_all_usage_pools()
+            except Exception as exc:
+                logger.debug("Usage sampler iteration failed: %s", exc)
+            await asyncio.sleep(900.0)
+    except asyncio.CancelledError:
+        return
+
+
 # Startup & shutdown events
 @app.on_event("startup")
 async def startup_event():
+    global _usage_sampler_task
     plugin_manager.discover_and_load_all()
+    if (
+        not os.environ.get("PYTEST_CURRENT_TEST")
+        and os.environ.get("LLMPROXY_DISABLE_USAGE_POLLING") != "1"
+    ):
+        _usage_sampler_task = asyncio.create_task(_usage_sampler_loop())
 
 @app.on_event("shutdown")
 async def shutdown_event():
+    global _usage_sampler_task
+    if _usage_sampler_task is not None:
+        _usage_sampler_task.cancel()
+        try:
+            await _usage_sampler_task
+        except asyncio.CancelledError:
+            pass
+        _usage_sampler_task = None
     plugin_manager.flush()
 
 # Try to register API routers if available

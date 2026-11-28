@@ -455,17 +455,16 @@
               </div>
             </div>
             <div class="status-graph-options">
-              <div class="graph-segmented" id="graph-metric-tabs" role="group" aria-label="Graph metric">
-                <button class="graph-seg-btn active" data-metric="tokens" type="button">Tokens</button>
-                <button class="graph-seg-btn" data-metric="requests" type="button">Requests</button>
-                <button class="graph-seg-btn" data-metric="cache" type="button">Cache %</button>
-                <button class="graph-seg-btn" data-metric="latency" type="button">Latency</button>
+              <div class="graph-segmented" id="graph-series-tabs" role="group" aria-label="Series granularity">
+                <button class="graph-seg-btn active" data-series="pooled" type="button">Pooled</button>
+                <button class="graph-seg-btn" data-series="windows" type="button">Windows</button>
               </div>
               <div class="graph-segmented" id="graph-range-tabs" role="group" aria-label="Time range">
                 <button class="graph-seg-btn" data-range="1h" type="button">1H</button>
                 <button class="graph-seg-btn" data-range="6h" type="button">6H</button>
                 <button class="graph-seg-btn" data-range="24h" type="button">24H</button>
                 <button class="graph-seg-btn" data-range="7d" type="button">7D</button>
+                <button class="graph-seg-btn" data-range="30d" type="button">30D</button>
                 <button class="graph-seg-btn active" data-range="all" type="button">All</button>
               </div>
             </div>
@@ -474,31 +473,31 @@
 
         <div class="stats-grid status-graph-kpis" id="graph-kpis-grid">
           <div class="stat-card">
-            <span class="stat-eyebrow">Requests</span>
-            <span class="stat-value" id="graph-kpi-requests">0</span>
-            <span class="stat-subtext" id="graph-kpi-success">100% success</span>
+            <span class="stat-eyebrow">Metered Pools</span>
+            <span class="stat-value" id="graph-kpi-pools">0</span>
+            <span class="stat-subtext" id="graph-kpi-providers">0 providers</span>
           </div>
           <div class="stat-card">
-            <span class="stat-eyebrow">Total Tokens</span>
-            <span class="stat-value" id="graph-kpi-tokens">0</span>
-            <span class="stat-subtext" id="graph-kpi-tokens-sub">0 in / 0 out</span>
+            <span class="stat-eyebrow">Average Usage</span>
+            <span class="stat-value" id="graph-kpi-avg-usage">0%</span>
+            <span class="stat-subtext">Mean across visible pools</span>
           </div>
           <div class="stat-card">
-            <span class="stat-eyebrow">Cache Hit Rate</span>
-            <span class="stat-value" id="graph-kpi-cache">0%</span>
-            <span class="stat-subtext" id="graph-kpi-cache-sub">0 cached tokens</span>
+            <span class="stat-eyebrow">Peak Usage</span>
+            <span class="stat-value" id="graph-kpi-peak-usage">0%</span>
+            <span class="stat-subtext" id="graph-kpi-peak-name">—</span>
           </div>
           <div class="stat-card">
-            <span class="stat-eyebrow">Avg Latency</span>
-            <span class="stat-value" id="graph-kpi-latency">0 ms</span>
-            <span class="stat-subtext" id="graph-kpi-errors">0 errors</span>
+            <span class="stat-eyebrow">Recorded Points</span>
+            <span class="stat-value" id="graph-kpi-points">0</span>
+            <span class="stat-subtext" id="graph-kpi-latest">No samples yet</span>
           </div>
         </div>
 
         <div class="card status-graph-chart-card">
           <div class="card-header" style="display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;">
             <div class="card-title-row">
-              <h3 id="graph-chart-title">Token Usage Over Time</h3>
+              <h3 id="graph-chart-title">Usage % Over Date</h3>
               <span class="badge" id="graph-chart-subtitle">All Providers</span>
             </div>
             <div class="graph-legend" id="graph-timeseries-legend"></div>
@@ -506,25 +505,15 @@
           <div class="graph-chart-stage" id="graph-timeseries-container"></div>
         </div>
 
-        <div class="status-graph-secondary-grid">
-          <div class="card status-graph-subcard">
-            <div class="card-header">
-              <div class="card-title-row">
-                <h3>Pool Remaining Capacity</h3>
-                <span class="badge" id="graph-pool-count-badge">0 pools</span>
-              </div>
+        <div class="card status-graph-subcard">
+          <div class="card-header" style="display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;">
+            <div class="card-title-row">
+              <h3>Current Pool Usage %</h3>
+              <span class="badge" id="graph-pool-count-badge">0 pools</span>
             </div>
-            <div class="graph-subcard-body" id="graph-pool-capacity-container"></div>
+            <span style="font-size: 12px; color: var(--ink-muted);">Excludes providers without reported % limits or credit-only balances</span>
           </div>
-          <div class="card status-graph-subcard">
-            <div class="card-header">
-              <div class="card-title-row">
-                <h3 id="graph-breakdown-title">Usage by Provider</h3>
-                <span class="badge" id="graph-breakdown-badge">Requests &amp; Tokens</span>
-              </div>
-            </div>
-            <div class="graph-subcard-body" id="graph-provider-breakdown-container"></div>
-          </div>
+          <div class="graph-subcard-body" id="graph-pool-capacity-container"></div>
         </div>
       </div>
     </section>

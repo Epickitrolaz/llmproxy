@@ -16,6 +16,11 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 from llmproxy.core.interface import BasePlugin
+from llmproxy.core.usage import (
+    build_usage_pools,
+    is_percentage_usage_pool,
+    stored_usage_limits,
+)
 from llmproxy.schemas import (
     Account,
     AccountCreate,
@@ -100,6 +105,8 @@ class PluginManager:
         self.proxy_rr_indices: Dict[str, int] = {}
         self.logs: List[RequestLogEntry] = []
         self.stats_file = self.data_dir / "stats.json"
+        self.usage_history_file = self.data_dir / "usage_history.json"
+        self.usage_history: Dict[str, Dict[str, Any]] = {}
         self.total_requests_count: int = 0
 
         # Write optimization state
@@ -109,6 +116,8 @@ class PluginManager:
         self._logs_timer: Optional[threading.Timer] = None
         self._api_keys_dirty = False
         self._api_keys_timer: Optional[threading.Timer] = None
+        self._usage_history_dirty = False
+        self._usage_history_timer: Optional[threading.Timer] = None
         self._flush_interval: float = 3.0
 
         atexit.register(self.flush)
@@ -120,6 +129,7 @@ class PluginManager:
         self._load_logs()
         self._load_stats()
         self._load_proxies()
+        self._load_usage_history()
 
     def _atomic_write(self, target_file: Path, content: str) -> None:
         """Write content to target_file safely using an atomic temporary file replacement."""
@@ -336,9 +346,322 @@ class PluginManager:
         self._save_stats()
 
     def flush(self) -> None:
-        """Flush any pending dirty data (logs, usage counters) to disk immediately."""
+        """Flush any pending dirty data (logs, usage counters, history) to disk immediately."""
         self._flush_logs()
         self._flush_api_keys()
+        self._flush_usage_history()
+
+    def _load_usage_history(self) -> None:
+        """Load persisted pool usage % time-series history from disk."""
+        if self.usage_history_file.exists():
+            try:
+                raw = json.loads(self.usage_history_file.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    self.usage_history = {
+                        str(k): v
+                        for k, v in raw.items()
+                        if isinstance(v, dict) and isinstance(v.get("points"), list)
+                    }
+                    return
+            except Exception as e:
+                logger.warning(
+                    "Failed to load usage history from %s: %s", self.usage_history_file, e
+                )
+        self.usage_history = {}
+
+    def _save_usage_history(self) -> None:
+        """Persist pool usage history to disk immediately."""
+        with self._write_lock:
+            self._usage_history_dirty = False
+            if self._usage_history_timer:
+                self._usage_history_timer.cancel()
+                self._usage_history_timer = None
+            snapshot = json.loads(json.dumps(self.usage_history))
+        self._atomic_write(self.usage_history_file, json.dumps(snapshot, indent=2))
+
+    def _schedule_usage_history_save(self) -> None:
+        """Debounce usage history writes to disk."""
+        with self._write_lock:
+            self._usage_history_dirty = True
+            if self._usage_history_timer is not None:
+                return
+            timer = threading.Timer(self._flush_interval, self._flush_usage_history)
+            timer.daemon = True
+            self._usage_history_timer = timer
+            timer.start()
+
+    def _flush_usage_history(self) -> None:
+        """Flush pending usage history writes to disk."""
+        with self._write_lock:
+            if not self._usage_history_dirty:
+                return
+            self._usage_history_dirty = False
+            if self._usage_history_timer:
+                self._usage_history_timer.cancel()
+                self._usage_history_timer = None
+            snapshot = json.loads(json.dumps(self.usage_history))
+        self._atomic_write(self.usage_history_file, json.dumps(snapshot, indent=2))
+
+    def record_usage_pools(
+        self,
+        pools: List[Dict[str, Any]],
+        timestamp: Optional[float] = None,
+        heartbeat_seconds: float = 900.0,
+        debounce_seconds: float = 15.0,
+        retention_days: int = 90,
+    ) -> int:
+        """Record percentage-usage snapshots for eligible provider/tier pools.
+
+        Pools without reported percentage limits or with dollar/credit balances
+        are skipped. Returns the number of pool series updated.
+        """
+        ts = float(timestamp if timestamp is not None else time.time())
+        cutoff = ts - (retention_days * 86400.0)
+        updated = 0
+
+        with self._write_lock:
+            for pool in pools:
+                if not is_percentage_usage_pool(pool):
+                    continue
+                pool_id = str(pool.get("id") or "").strip()
+                provider_id = str(pool.get("provider_id") or "").strip()
+                if not pool_id or not provider_id:
+                    continue
+
+                plugin = self.plugins.get(provider_id)
+                if plugin is not None and not getattr(
+                    plugin.metadata, "supports_usage_meter", False
+                ):
+                    continue
+
+                used_percent = round(
+                    max(0.0, min(100.0, float(pool["used_percent"]))), 2
+                )
+                windows_payload = [
+                    {
+                        "id": str(w.get("id") or w.get("label") or "limit"),
+                        "label": str(w.get("label") or w.get("id") or "limit"),
+                        "group": str(w.get("group") or ""),
+                        "usedPercent": round(
+                            max(0.0, min(100.0, float(w.get("usedPercent") or 0.0))), 2
+                        ),
+                    }
+                    for w in (pool.get("windows") or [])
+                    if isinstance(w, dict)
+                ]
+
+                series = self.usage_history.setdefault(
+                    pool_id,
+                    {
+                        "pool_id": pool_id,
+                        "provider_id": provider_id,
+                        "provider_name": str(pool.get("provider_name") or provider_id),
+                        "tier": str(pool.get("tier") or "standard"),
+                        "tier_label": str(pool.get("tier_label") or "Standard"),
+                        "paid": bool(pool.get("paid", False)),
+                        "points": [],
+                    },
+                )
+                series["provider_name"] = str(
+                    pool.get("provider_name") or series.get("provider_name") or provider_id
+                )
+                series["tier"] = str(pool.get("tier") or series.get("tier") or "standard")
+                series["tier_label"] = str(
+                    pool.get("tier_label") or series.get("tier_label") or "Standard"
+                )
+                series["paid"] = bool(pool.get("paid", series.get("paid", False)))
+
+                points: List[Dict[str, Any]] = series.setdefault("points", [])
+                point = {
+                    "t": round(ts, 2),
+                    "u": used_percent,
+                    "n": int(pool.get("account_count") or 0),
+                    "w": windows_payload,
+                }
+
+                if not points:
+                    points.append(point)
+                    updated += 1
+                else:
+                    last = points[-1]
+                    last_t = float(last.get("t", 0.0))
+                    if ts < last_t:
+                        continue
+                    last_u = float(last.get("u", 0.0))
+                    last_windows = {
+                        str(w.get("id")): float(w.get("usedPercent", 0.0))
+                        for w in (last.get("w") or [])
+                        if isinstance(w, dict)
+                    }
+                    cur_windows = {
+                        w["id"]: w["usedPercent"] for w in windows_payload
+                    }
+                    changed = (
+                        abs(used_percent - last_u) >= 0.05
+                        or cur_windows != last_windows
+                    )
+                    if changed:
+                        if ts - last_t < debounce_seconds:
+                            points[-1] = point
+                        else:
+                            points.append(point)
+                        updated += 1
+                    elif ts - last_t >= heartbeat_seconds:
+                        points.append(point)
+                        updated += 1
+
+                if len(points) > 1:
+                    pruned = [pt for pt in points if float(pt.get("t", 0.0)) >= cutoff]
+                    if len(pruned) > 5000:
+                        pruned = pruned[-5000:]
+                    series["points"] = pruned
+
+        if updated:
+            self._schedule_usage_history_save()
+        return updated
+
+    def record_stored_provider_usage(
+        self, provider_id: str, timestamp: Optional[float] = None
+    ) -> int:
+        """Build and record pools for a header-metered provider from stored account snapshots."""
+        plugin = self.plugins.get(provider_id)
+        if plugin is not None and not getattr(
+            plugin.metadata, "supports_usage_meter", False
+        ):
+            return 0
+        accounts = [
+            acc
+            for acc in self.accounts.values()
+            if acc.provider_id == provider_id and not acc.disable_usage_tracking
+        ]
+        if not accounts:
+            return 0
+        quotas: Dict[str, Optional[Dict[str, Any]]] = {}
+        latest_checked: Optional[float] = timestamp
+        for acc in accounts:
+            snap = stored_usage_limits(acc)
+            if snap is None:
+                continue
+            quotas[acc.id] = snap
+            if timestamp is None:
+                checked_at = snap.get("checked_at")
+                if isinstance(checked_at, (int, float)):
+                    latest_checked = max(latest_checked or 0.0, float(checked_at))
+        if not quotas:
+            return 0
+        cfg = self.configs.get(provider_id) or {}
+        meta = getattr(plugin, "metadata", None)
+        pinned = bool(
+            cfg.get("pinned")
+            if isinstance(cfg, dict) and cfg.get("pinned") is not None
+            else getattr(meta, "pinned", False)
+        )
+        name = getattr(meta, "name", None) or provider_id
+        pools = build_usage_pools(
+            accounts,
+            quotas,
+            provider_names={provider_id: name},
+            provider_pinned={provider_id: pinned},
+        )
+        return self.record_usage_pools(pools, timestamp=latest_checked)
+
+    def get_usage_history(
+        self,
+        since: Optional[float] = None,
+        provider_ids: Optional[Set[str]] = None,
+    ) -> Dict[str, Any]:
+        """Return persisted usage % time-series grouped by pool, filtered to active metered providers."""
+        series_list: List[Dict[str, Any]] = []
+        providers_map: Dict[str, Dict[str, Any]] = {}
+
+        with self._write_lock:
+            snapshot = json.loads(json.dumps(self.usage_history))
+
+        for pool_id, raw_series in snapshot.items():
+            provider_id = str(raw_series.get("provider_id") or "")
+            if not provider_id:
+                continue
+            if provider_ids is not None and provider_id not in provider_ids:
+                continue
+            plugin = self.plugins.get(provider_id)
+            if plugin is not None and not getattr(
+                plugin.metadata, "supports_usage_meter", False
+            ):
+                continue
+
+            meta = getattr(plugin, "metadata", None)
+            cfg = self.configs.get(provider_id) or {}
+            enabled = (
+                cfg.get("enabled")
+                if isinstance(cfg, dict) and cfg.get("enabled") is not None
+                else getattr(meta, "enabled", True)
+            )
+            if not enabled:
+                continue
+            pinned = bool(
+                cfg.get("pinned")
+                if isinstance(cfg, dict) and cfg.get("pinned") is not None
+                else getattr(meta, "pinned", False)
+            )
+            provider_name = (
+                getattr(meta, "name", None)
+                or str(raw_series.get("provider_name") or provider_id)
+            )
+
+            raw_points = raw_series.get("points") or []
+            points = [
+                {
+                    "timestamp": float(pt["t"]),
+                    "used_percent": float(pt["u"]),
+                    "account_count": int(pt.get("n") or 0),
+                    "windows": list(pt.get("w") or []),
+                }
+                for pt in raw_points
+                if isinstance(pt, dict)
+                and pt.get("t") is not None
+                and pt.get("u") is not None
+                and (since is None or float(pt["t"]) >= since)
+            ]
+            if not points:
+                continue
+
+            latest = points[-1]
+            series_list.append(
+                {
+                    "pool_id": pool_id,
+                    "provider_id": provider_id,
+                    "provider_name": provider_name,
+                    "tier": str(raw_series.get("tier") or "standard"),
+                    "tier_label": str(raw_series.get("tier_label") or "Standard"),
+                    "paid": bool(raw_series.get("paid", False)),
+                    "pinned": pinned,
+                    "latest_used_percent": latest["used_percent"],
+                    "latest_remaining_fraction": round(
+                        max(0.0, min(1.0, (100.0 - latest["used_percent"]) / 100.0)), 4
+                    ),
+                    "latest_account_count": latest["account_count"],
+                    "latest_timestamp": latest["timestamp"],
+                    "points": points,
+                }
+            )
+            providers_map.setdefault(
+                provider_id,
+                {"id": provider_id, "name": provider_name, "pinned": pinned},
+            )
+
+        series_list.sort(
+            key=lambda item: (
+                not item["pinned"],
+                not item["paid"],
+                item["provider_name"].lower(),
+                item["tier_label"].lower(),
+            )
+        )
+        providers_list = sorted(
+            providers_map.values(),
+            key=lambda item: (not item["pinned"], item["name"].lower()),
+        )
+        return {"series": series_list, "providers": providers_list}
 
     def _load_proxies(self) -> None:
         """Load external proxies from disk."""

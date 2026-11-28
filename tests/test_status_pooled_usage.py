@@ -238,14 +238,158 @@ def test_status_tab_has_graph_view_with_provider_filtering():
     assert 'id="status-view-graph"' in index_html
     assert 'id="btn-status-view-graph"' in index_html
     assert 'id="graph-provider-filters"' in index_html
-    assert 'id="graph-metric-tabs"' in index_html
+    assert 'id="graph-series-tabs"' in index_html
     assert 'id="graph-range-tabs"' in index_html
     assert 'id="graph-timeseries-container"' in index_html
+    assert "Usage % Over Date" in index_html
 
     assert "function setStatusView(" in app_js
     assert "function renderGraphTimeseries(" in app_js
     assert "function renderGraphProviderFilters(" in app_js
+    assert "function isPercentageUsagePool(" in app_js
+    assert "/api/usage/history" in app_js
     assert "state.graphProviders" in app_js
+    assert '"Usage %"' in app_js
+    assert '"Date"' in app_js
     assert ".status-view-switcher" in style_css
     assert ".graph-svg" in style_css
     assert ".pool-tier-badge" in style_css
+
+
+def test_is_percentage_usage_pool_excludes_unmetered_and_credit_pools():
+    from llmproxy.core.usage import is_percentage_usage_pool
+
+    assert is_percentage_usage_pool(
+        {
+            "id": "antigravity::g1-pro-tier",
+            "used_percent": 12.5,
+            "windows": [{"id": "w", "label": "Weekly", "usedPercent": 12.5}],
+            "credits": None,
+            "balances": [],
+        }
+    ) is True
+
+    # OpenRouter paid tier reports dollar credits -> excluded
+    assert is_percentage_usage_pool(
+        {
+            "id": "openrouter::paid",
+            "used_percent": 0.0,
+            "windows": [{"id": "openrouter_free_daily", "label": "Free Daily", "usedPercent": 0.0}],
+            "credits": 7.5,
+            "balances": [],
+        }
+    ) is False
+
+    # NanoGPT reports dollar balance without percentage windows -> excluded
+    assert is_percentage_usage_pool(
+        {
+            "id": "nanogpt::standard",
+            "used_percent": None,
+            "windows": [],
+            "credits": None,
+            "balances": [{"label": "available balance", "value": 4.75}],
+        }
+    ) is False
+
+    # Unmetered / summary-only pool -> excluded
+    assert is_percentage_usage_pool(
+        {
+            "id": "gemini::standard",
+            "used_percent": None,
+            "windows": [],
+            "credits": None,
+            "balances": [],
+        }
+    ) is False
+
+
+def test_usage_history_records_percentage_pools_and_filters_by_provider_and_range(
+    tmp_path, monkeypatch
+):
+    from fastapi.testclient import TestClient
+    from llmproxy.core.manager import PluginManager
+    from llmproxy.dashboard import router as dashboard_router
+    from llmproxy.main import app
+
+    pm = PluginManager(plugins_dir=tmp_path / "plugins", data_dir=tmp_path / "data")
+    monkeypatch.setattr(dashboard_router, "plugin_manager", pm)
+
+    pools = [
+        {
+            "id": "antigravity::g1-pro-tier",
+            "provider_id": "antigravity",
+            "provider_name": "Google Antigravity",
+            "tier": "g1-pro-tier",
+            "tier_label": "Google AI Pro",
+            "paid": True,
+            "account_count": 5,
+            "used_percent": 15.0,
+            "credits": None,
+            "balances": [],
+            "windows": [
+                {"id": "gemini-weekly", "label": "Weekly Limit", "group": "Gemini", "usedPercent": 20.0},
+                {"id": "gemini-5h", "label": "5h Limit", "group": "Gemini", "usedPercent": 10.0},
+            ],
+        },
+        {
+            "id": "openrouter::paid",
+            "provider_id": "openrouter",
+            "provider_name": "OpenRouter",
+            "tier": "paid",
+            "tier_label": "Paid",
+            "paid": True,
+            "account_count": 1,
+            "used_percent": 0.0,
+            "credits": 5.5,
+            "balances": [],
+            "windows": [{"id": "openrouter_free_daily", "label": "Free Daily", "group": "OR", "usedPercent": 0.0}],
+        },
+        {
+            "id": "nanogpt::standard",
+            "provider_id": "nanogpt",
+            "provider_name": "NanoGPT",
+            "tier": "standard",
+            "tier_label": "Standard",
+            "paid": False,
+            "account_count": 1,
+            "used_percent": None,
+            "credits": None,
+            "balances": [{"label": "available balance", "value": 4.75}],
+            "windows": [],
+        },
+    ]
+
+    import time as _time
+
+    now = _time.time()
+    # Two points: 10 days ago and 10 minutes ago
+    assert pm.record_usage_pools(pools, timestamp=now - 10 * 86400) == 1
+    pools[0]["used_percent"] = 45.0
+    pools[0]["windows"][0]["usedPercent"] = 60.0
+    assert pm.record_usage_pools(pools, timestamp=now - 600) == 1
+
+    # Credit-only and balance-only pools must never appear in usage_history.
+    assert list(pm.usage_history.keys()) == ["antigravity::g1-pro-tier"]
+    pm._flush_usage_history()
+    assert (tmp_path / "data" / "usage_history.json").exists()
+
+    with TestClient(app, headers={"X-Admin-Token": "test-admin-token"}) as client:
+        all_resp = client.get("/api/usage/history", params={"range": "all"})
+        assert all_resp.status_code == 200
+        body = all_resp.json()
+        assert [p["id"] for p in body["providers"]] == ["antigravity"]
+        assert len(body["series"]) == 1
+        pts = body["series"][0]["points"]
+        assert [pt["used_percent"] for pt in pts] == [15.0, 45.0]
+
+        # 24h window drops the 10-day-old point and keeps the 10-minute-old point.
+        recent_resp = client.get("/api/usage/history", params={"range": "24h"})
+        assert recent_resp.status_code == 200
+        recent_pts = recent_resp.json()["series"][0]["points"]
+        assert [pt["used_percent"] for pt in recent_pts] == [45.0]
+
+        # Filtering to an unrelated provider returns no series while keeping provider filter options.
+        filtered_resp = client.get("/api/usage/history", params={"range": "all", "providers": "codex"})
+        assert filtered_resp.status_code == 200
+        assert filtered_resp.json()["series"] == []
+        assert [p["id"] for p in filtered_resp.json()["providers"]] == ["antigravity"]

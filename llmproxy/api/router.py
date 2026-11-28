@@ -771,6 +771,11 @@ async def chat_completions(request: ChatCompletionRequest, http_request: Request
                 latency_ms = round((time.time() - start_time) * 1000, 2)
                 if current_account and not current_account.id.startswith("default-"):
                     plugin_manager.mark_account_result(current_account.id, success=True)
+                    if getattr(plugin.metadata, "supports_usage_meter", False) and (
+                        isinstance(current_account.extra_config, dict)
+                        and current_account.extra_config.get("usage_limits")
+                    ):
+                        plugin_manager.record_stored_provider_usage(plugin.metadata.id)
                 if current_proxy:
                     plugin_manager.mark_proxy_result(current_proxy.id, success=True)
                 if matched_api_key:
@@ -890,6 +895,11 @@ async def chat_completions(request: ChatCompletionRequest, http_request: Request
 
             if candidate and not candidate.id.startswith("default-"):
                 plugin_manager.mark_account_result(candidate.id, success=True)
+                if getattr(plugin.metadata, "supports_usage_meter", False) and (
+                    isinstance(candidate.extra_config, dict)
+                    and candidate.extra_config.get("usage_limits")
+                ):
+                    plugin_manager.record_stored_provider_usage(plugin.metadata.id)
             if attempt_proxy:
                 plugin_manager.mark_proxy_result(attempt_proxy.id, success=True)
             if matched_api_key:
