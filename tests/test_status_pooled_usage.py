@@ -241,7 +241,7 @@ def test_status_tab_has_graph_view_with_provider_filtering():
     assert 'id="graph-series-tabs"' in index_html
     assert 'id="graph-range-tabs"' in index_html
     assert 'id="graph-timeseries-container"' in index_html
-    assert "Usage % Over Date" in index_html
+    assert "Remaining % Over Date" in index_html
 
     assert "function setStatusView(" in app_js
     assert "function renderGraphTimeseries(" in app_js
@@ -249,7 +249,10 @@ def test_status_tab_has_graph_view_with_provider_filtering():
     assert "function isPercentageUsagePool(" in app_js
     assert "/api/usage/history" in app_js
     assert "state.graphProviders" in app_js
-    assert '"Usage %"' in app_js
+    # Remaining %: 100 - used, so 0% means fully used.
+    assert "y: 100 - Math.min(100, Math.max(0, Number(pt.used_percent ?? 0)))" in app_js
+    assert "y: 100 - Math.min(100, Math.max(0, Number(w.usedPercent ?? 0)))" in app_js
+    assert '"Remaining %"' in app_js
     assert '"Date"' in app_js
     assert ".status-view-switcher" in style_css
     assert ".graph-svg" in style_css

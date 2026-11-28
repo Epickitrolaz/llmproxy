@@ -478,13 +478,13 @@
             <span class="stat-subtext" id="graph-kpi-providers">0 providers</span>
           </div>
           <div class="stat-card">
-            <span class="stat-eyebrow">Average Usage</span>
-            <span class="stat-value" id="graph-kpi-avg-usage">0%</span>
-            <span class="stat-subtext">Mean across visible pools</span>
+            <span class="stat-eyebrow">Average Remaining</span>
+            <span class="stat-value" id="graph-kpi-avg-usage">100%</span>
+            <span class="stat-subtext">Mean capacity left across visible pools</span>
           </div>
           <div class="stat-card">
-            <span class="stat-eyebrow">Peak Usage</span>
-            <span class="stat-value" id="graph-kpi-peak-usage">0%</span>
+            <span class="stat-eyebrow">Lowest Remaining</span>
+            <span class="stat-value" id="graph-kpi-peak-usage">100%</span>
             <span class="stat-subtext" id="graph-kpi-peak-name">—</span>
           </div>
           <div class="stat-card">
@@ -497,10 +497,13 @@
         <div class="card status-graph-chart-card">
           <div class="card-header" style="display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;">
             <div class="card-title-row">
-              <h3 id="graph-chart-title">Usage % Over Date</h3>
+              <h3 id="graph-chart-title">Remaining % Over Date</h3>
               <span class="badge" id="graph-chart-subtitle">All Providers</span>
             </div>
-            <div class="graph-legend" id="graph-timeseries-legend"></div>
+            <div style="display: flex; align-items: center; gap: 14px; flex-wrap: wrap;">
+              <span class="graph-axis-hint">0% = fully used · 100% = fully available</span>
+              <div class="graph-legend" id="graph-timeseries-legend"></div>
+            </div>
           </div>
           <div class="graph-chart-stage" id="graph-timeseries-container"></div>
         </div>
@@ -508,7 +511,7 @@
         <div class="card status-graph-subcard">
           <div class="card-header" style="display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;">
             <div class="card-title-row">
-              <h3>Current Pool Usage %</h3>
+              <h3>Current Pool Remaining %</h3>
               <span class="badge" id="graph-pool-count-badge">0 pools</span>
             </div>
             <span style="font-size: 12px; color: var(--ink-muted);">Excludes providers without reported % limits or credit-only balances</span>

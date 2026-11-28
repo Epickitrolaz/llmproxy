@@ -3994,7 +3994,7 @@ curl -X POST ${baseUrl}/chat/completions \\
             }
             entry.points.push({
               x: tsMs,
-              y: Math.min(100, Math.max(0, Number(w.usedPercent ?? 0))),
+              y: 100 - Math.min(100, Math.max(0, Number(w.usedPercent ?? 0))),
               windows: [w],
               accountCount: pt.account_count || pool.latest_account_count || 0,
             });
@@ -4013,7 +4013,7 @@ curl -X POST ${baseUrl}/chat/completions \\
         const pts = (pool.points || [])
           .map((pt) => ({
             x: Number(pt.timestamp) * 1000,
-            y: Math.min(100, Math.max(0, Number(pt.used_percent ?? 0))),
+            y: 100 - Math.min(100, Math.max(0, Number(pt.used_percent ?? 0))),
             windows: Array.isArray(pt.windows) ? pt.windows : [],
             accountCount: pt.account_count || pool.latest_account_count || 0,
           }))
@@ -4092,17 +4092,19 @@ curl -X POST ${baseUrl}/chat/completions \\
     const poolCount = filteredPools.length;
     const providerCount = new Set(filteredPools.map((p) => p.provider_id)).size;
 
-    const latestValues = filteredPools
-      .map((p) => Number(p.latest_used_percent))
+    const remainingValues = filteredPools
+      .map((p) => 100 - Number(p.latest_used_percent))
       .filter((v) => !isNaN(v));
-    const avgUsage = latestValues.length
-      ? latestValues.reduce((sum, v) => sum + v, 0) / latestValues.length
+    const avgRemaining = remainingValues.length
+      ? remainingValues.reduce((sum, v) => sum + v, 0) / remainingValues.length
       : 0;
 
-    let peakPool = null;
+    // Bars/graph show remaining capacity, so the most depleted pool is the
+    // one with the lowest remaining percentage.
+    let lowestPool = null;
     filteredPools.forEach((p) => {
-      if (!peakPool || Number(p.latest_used_percent) > Number(peakPool.latest_used_percent)) {
-        peakPool = p;
+      if (!lowestPool || Number(p.latest_used_percent) > Number(lowestPool.latest_used_percent)) {
+        lowestPool = p;
       }
     });
 
@@ -4120,16 +4122,16 @@ curl -X POST ${baseUrl}/chat/completions \\
       el.graphKpiProviders.textContent = `${providerCount} metered provider${providerCount === 1 ? "" : "s"}`;
     }
     if (el.graphKpiAvgUsage) {
-      el.graphKpiAvgUsage.textContent = `${Math.round(avgUsage * 10) / 10}%`;
+      el.graphKpiAvgUsage.textContent = `${Math.round(avgRemaining * 10) / 10}%`;
     }
     if (el.graphKpiPeakUsage) {
-      el.graphKpiPeakUsage.textContent = peakPool
-        ? `${Math.round(Number(peakPool.latest_used_percent) * 10) / 10}%`
-        : "0%";
+      el.graphKpiPeakUsage.textContent = lowestPool
+        ? `${Math.round((100 - Number(lowestPool.latest_used_percent)) * 10) / 10}%`
+        : "100%";
     }
     if (el.graphKpiPeakName) {
-      el.graphKpiPeakName.textContent = peakPool
-        ? `${peakPool.provider_name} • ${peakPool.tier_label}`
+      el.graphKpiPeakName.textContent = lowestPool
+        ? `${lowestPool.provider_name} • ${lowestPool.tier_label} (${Math.round(Number(lowestPool.latest_used_percent) * 10) / 10}% used)`
         : "—";
     }
     if (el.graphKpiPoints) el.graphKpiPoints.textContent = String(totalPoints);
@@ -4163,7 +4165,7 @@ curl -X POST ${baseUrl}/chat/completions \\
         item.innerHTML = `
           <span class="graph-legend-swatch" style="background: ${line.color};"></span>
           <span>${escapeHtml(line.label)}</span>
-          <span style="font-family: var(--font-mono); color: var(--ink-muted);">${Math.round(line.latestY * 10) / 10}%</span>
+          <span style="font-family: var(--font-mono); color: var(--ink-muted);">${Math.round(line.latestY * 10) / 10}% left</span>
         `;
         item.addEventListener("click", () => {
           if (state.graphHiddenSeries.has(line.id)) {
@@ -4268,7 +4270,7 @@ curl -X POST ${baseUrl}/chat/completions \\
       fill: "#71717a",
       "font-size": "10.5",
       "font-family": "var(--font-sans)",
-    }, "Usage %");
+    }, "Remaining %");
 
     // X-axis vertical gridlines & Date ticks
     const xSteps = 5;
@@ -4431,7 +4433,7 @@ curl -X POST ${baseUrl}/chat/completions \\
         <div class="graph-tooltip-title">${escapeHtml(displayTime)}</div>
         ${entries.map(({ line, pt }) => {
           const winLine = state.graphSeriesMode === "pooled" && pt.windows && pt.windows.length > 1
-            ? `<div style="font-size: 10px; color: var(--ink-muted); padding-left: 15px; margin-bottom: 3px;">${pt.windows.map((w) => `${escapeHtml(w.label)}: ${Math.round(Number(w.usedPercent || 0) * 10) / 10}%`).join(" · ")}</div>`
+            ? `<div style="font-size: 10px; color: var(--ink-muted); padding-left: 15px; margin-bottom: 3px;">${pt.windows.map((w) => `${escapeHtml(w.label)}: ${Math.round((100 - Number(w.usedPercent || 0)) * 10) / 10}% left`).join(" · ")}</div>`
             : "";
           return `
             <div class="graph-tooltip-row">
@@ -4439,7 +4441,7 @@ curl -X POST ${baseUrl}/chat/completions \\
                 <span class="graph-legend-swatch" style="background: ${line.color};"></span>
                 <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(line.label)}</span>
               </span>
-              <strong>${Math.round(pt.y * 10) / 10}%</strong>
+              <strong>${Math.round(pt.y * 10) / 10}% left</strong>
             </div>
             ${winLine}
           `;
@@ -4493,10 +4495,10 @@ curl -X POST ${baseUrl}/chat/completions \\
             <span class="truncate">${escapeHtml(pool.provider_name)}</span>
             ${pool.latest_account_count > 0 ? `<span class="pool-count-pill">×${pool.latest_account_count}</span>` : ""}
           </span>
-          <span class="graph-hbar-value" style="color: ${barColor};">${usedPct}% used · ${remPct}% left</span>
+          <span class="graph-hbar-value" style="color: ${barColor};">${remPct}% left · ${usedPct}% used</span>
         </div>
         <div class="graph-hbar-track">
-          <div class="graph-hbar-fill" style="width: ${usedPct}%; background: ${barColor};"></div>
+          <div class="graph-hbar-fill" style="width: ${remPct}%; background: ${barColor};"></div>
         </div>
       `;
       container.appendChild(row);
@@ -4514,8 +4516,8 @@ curl -X POST ${baseUrl}/chat/completions \\
 
     if (el.graphChartTitle) {
       el.graphChartTitle.textContent = state.graphSeriesMode === "windows"
-        ? "Window Usage % Over Date"
-        : "Usage % Over Date";
+        ? "Window Remaining % Over Date"
+        : "Remaining % Over Date";
     }
     if (el.graphChartSubtitle) {
       const count = state.graphProviders.size;

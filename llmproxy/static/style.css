@@ -2356,6 +2356,14 @@ input:checked + .slider:before {
   color: var(--ink-secondary);
 }
 
+.graph-axis-hint {
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+
 .graph-legend-item {
   display: inline-flex;
   align-items: center;
