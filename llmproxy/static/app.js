@@ -30,8 +30,10 @@
     statusProviderFilter: "",
     expandedStatusGroups: new Set(),
     graphProviders: new Set(), // empty => All Providers
-    graphMetric: "tokens", // "tokens" | "requests" | "cache" | "latency"
-    graphRange: "all", // "1h" | "6h" | "24h" | "7d" | "all"
+    graphSeriesMode: "pooled", // "pooled" | "windows"
+    graphRange: "all", // "1h" | "6h" | "24h" | "7d" | "30d" | "all"
+    graphHiddenSeries: new Set(),
+    usageHistory: null,
     activeSnippetLang: "python",
     selectedSnippetModel: "test-model",
     temporaryApiKey: null,
@@ -145,25 +147,21 @@
     logsAutoToggle: document.getElementById("logs-auto-toggle"),
     // Status Graph View
     graphProviderFilters: document.getElementById("graph-provider-filters"),
-    graphMetricTabs: document.getElementById("graph-metric-tabs"),
+    graphSeriesTabs: document.getElementById("graph-series-tabs"),
     graphRangeTabs: document.getElementById("graph-range-tabs"),
-    graphKpiRequests: document.getElementById("graph-kpi-requests"),
-    graphKpiSuccess: document.getElementById("graph-kpi-success"),
-    graphKpiTokens: document.getElementById("graph-kpi-tokens"),
-    graphKpiTokensSub: document.getElementById("graph-kpi-tokens-sub"),
-    graphKpiCache: document.getElementById("graph-kpi-cache"),
-    graphKpiCacheSub: document.getElementById("graph-kpi-cache-sub"),
-    graphKpiLatency: document.getElementById("graph-kpi-latency"),
-    graphKpiErrors: document.getElementById("graph-kpi-errors"),
+    graphKpiPools: document.getElementById("graph-kpi-pools"),
+    graphKpiProviders: document.getElementById("graph-kpi-providers"),
+    graphKpiAvgUsage: document.getElementById("graph-kpi-avg-usage"),
+    graphKpiPeakUsage: document.getElementById("graph-kpi-peak-usage"),
+    graphKpiPeakName: document.getElementById("graph-kpi-peak-name"),
+    graphKpiPoints: document.getElementById("graph-kpi-points"),
+    graphKpiLatest: document.getElementById("graph-kpi-latest"),
     graphChartTitle: document.getElementById("graph-chart-title"),
     graphChartSubtitle: document.getElementById("graph-chart-subtitle"),
     graphTimeseriesLegend: document.getElementById("graph-timeseries-legend"),
     graphTimeseriesContainer: document.getElementById("graph-timeseries-container"),
     graphPoolCountBadge: document.getElementById("graph-pool-count-badge"),
     graphPoolCapacityContainer: document.getElementById("graph-pool-capacity-container"),
-    graphBreakdownTitle: document.getElementById("graph-breakdown-title"),
-    graphBreakdownBadge: document.getElementById("graph-breakdown-badge"),
-    graphProviderBreakdownContainer: document.getElementById("graph-provider-breakdown-container"),
     // Modals
     modalNewProvider: document.getElementById("modal-new-provider"),
     modalTemplates: document.getElementById("modal-templates"),
@@ -3181,7 +3179,12 @@ curl -X POST ${baseUrl}/chat/completions \\
     await renderStatusAccountsGrid(fetchFreshQuota);
     renderStatusProviderTabs();
     renderLogsTable();
-    if (state.statusView === "graph") renderGraphView();
+    if (state.statusView === "graph") {
+      await fetchUsageHistory(false);
+      renderGraphView();
+    } else if (fetchFreshQuota) {
+      fetchUsageHistory(false).catch(() => {});
+    }
   }
 
   async function togglePluginPin(plugin) {
@@ -3844,7 +3847,7 @@ curl -X POST ${baseUrl}/chat/completions \\
     });
   }
 
-  // --- Graph view ----------------------------------------------------------
+  // --- Graph view (XY: Usage % vs Date) -----------------------------------
 
   const GRAPH_COLORS = [
     "#60a5fa", "#34d399", "#fbbf24", "#f472b6", "#a78bfa",
@@ -3857,153 +3860,204 @@ curl -X POST ${baseUrl}/chat/completions \\
     "6h": 6 * 3600 * 1000,
     "24h": 24 * 3600 * 1000,
     "7d": 7 * 24 * 3600 * 1000,
+    "30d": 30 * 24 * 3600 * 1000,
   };
 
-  function graphProviderColor(providerId) {
-    const ids = Array.from(new Set(state.logs.map((log) => log.plugin_id || "load_balancer"))).sort();
-    const index = Math.max(0, ids.indexOf(providerId));
-    return GRAPH_COLORS[index % GRAPH_COLORS.length];
+  async function fetchUsageHistory(refresh = false) {
+    try {
+      const qs = new URLSearchParams({
+        range: state.graphRange || "all",
+        refresh: refresh ? "1" : "0",
+      });
+      const res = await api(`/api/usage/history?${qs.toString()}`);
+      if (res && Array.isArray(res.series)) {
+        state.usageHistory = res;
+      }
+    } catch (err) {
+      console.error("Failed to load usage history", err);
+    }
+  }
+
+  function isPercentageUsagePool(pool) {
+    if (!pool || pool.poolRemaining === null || pool.poolRemaining === undefined) return false;
+    if (!Array.isArray(pool.groups) || !pool.groups.some((g) => g.buckets && g.buckets.length > 0)) {
+      return false;
+    }
+    if (pool.hasCredits) return false;
+    if (pool.balances && pool.balances.size > 0) return false;
+    return true;
   }
 
   function graphProviderName(providerId) {
     const plugin = state.plugins.find((p) => p.id === providerId);
-    return plugin ? plugin.name : providerId;
+    if (plugin) return plugin.name;
+    const fromHistory = (state.usageHistory && state.usageHistory.providers || []).find((p) => p.id === providerId);
+    return fromHistory ? fromHistory.name : providerId;
   }
 
-  function graphLogs() {
-    const now = Date.now();
-    const rangeMs = state.graphRange === "all" ? null : GRAPH_RANGE_MS[state.graphRange];
-    return state.logs.filter((log) => {
-      if (!log.timestamp) return false;
-      if (state.graphProviders.size > 0 && !state.graphProviders.has(log.plugin_id || "load_balancer")) {
-        return false;
-      }
-      if (rangeMs !== null && now - log.timestamp * 1000 > rangeMs) return false;
-      return true;
+  function graphPoolSeriesList() {
+    const historySeries = (state.usageHistory && Array.isArray(state.usageHistory.series))
+      ? state.usageHistory.series
+      : [];
+
+    if (historySeries.length > 0) {
+      return historySeries.filter((s) => s && Array.isArray(s.points) && s.points.length > 0);
+    }
+
+    // Fallback to live cached percentage pools if history hasn't populated yet.
+    const { pools } = buildUsagePools(state.accounts, getQuotaDataMap());
+    const nowSec = Date.now() / 1000;
+    return pools.filter(isPercentageUsagePool).map((pool) => {
+      const usedPct = Math.round((1 - pool.poolRemaining) * 10000) / 100;
+      const windows = [];
+      pool.groups.forEach((grp) => {
+        (grp.buckets || []).forEach((b) => {
+          windows.push({
+            id: b.bucketId || b.displayName || "limit",
+            label: b.displayName || b.bucketId || "Limit",
+            group: grp.displayName || "",
+            usedPercent: Math.round((1 - b.remainingFraction) * 10000) / 100,
+          });
+        });
+      });
+      return {
+        pool_id: pool.key,
+        provider_id: pool.providerId,
+        provider_name: pool.providerName,
+        tier: pool.tierKey,
+        tier_label: pool.tierLabel,
+        paid: pool.tierPro,
+        pinned: pool.providerPinned,
+        latest_used_percent: usedPct,
+        latest_remaining_fraction: pool.poolRemaining,
+        latest_account_count: pool.accountTotal,
+        latest_timestamp: nowSec,
+        points: [
+          {
+            timestamp: nowSec,
+            used_percent: usedPct,
+            account_count: pool.accountTotal,
+            windows,
+          },
+        ],
+      };
     });
   }
 
-  function graphBuckets(logs) {
-    const now = Date.now();
-    const rangeMs = state.graphRange === "all" ? null : GRAPH_RANGE_MS[state.graphRange];
-    let start;
-    let bucketCount;
-    if (rangeMs === null) {
-      const oldest = logs.reduce((min, log) => Math.min(min, log.timestamp * 1000), now);
-      const span = Math.max(now - oldest, 15 * 60 * 1000);
-      bucketCount = 24;
-      start = now - span;
+  function graphAvailableProviders(poolSeries) {
+    const fromHistory = (state.usageHistory && Array.isArray(state.usageHistory.providers))
+      ? state.usageHistory.providers
+      : [];
+    if (fromHistory.length > 0) return fromHistory;
+    const seen = new Map();
+    poolSeries.forEach((s) => {
+      if (!seen.has(s.provider_id)) {
+        seen.set(s.provider_id, {
+          id: s.provider_id,
+          name: s.provider_name || graphProviderName(s.provider_id),
+          pinned: !!s.pinned,
+        });
+      }
+    });
+    return Array.from(seen.values());
+  }
+
+  function graphSeriesColor(seriesId, allIds) {
+    const idx = Math.max(0, allIds.indexOf(seriesId));
+    return GRAPH_COLORS[idx % GRAPH_COLORS.length];
+  }
+
+  function graphFilteredPoolSeries(poolSeries) {
+    if (state.graphProviders.size === 0) return poolSeries;
+    return poolSeries.filter((s) => state.graphProviders.has(s.provider_id));
+  }
+
+  function buildXyChartLines(filteredPools) {
+    const lines = [];
+    if (state.graphSeriesMode === "windows") {
+      filteredPools.forEach((pool) => {
+        const windowMap = new Map();
+        (pool.points || []).forEach((pt) => {
+          const tsMs = Number(pt.timestamp) * 1000;
+          (pt.windows || []).forEach((w) => {
+            const winId = String(w.id || w.label || "limit");
+            const lineId = `${pool.pool_id}::${winId}`;
+            let entry = windowMap.get(lineId);
+            if (!entry) {
+              entry = {
+                id: lineId,
+                providerId: pool.provider_id,
+                label: `${pool.provider_name} (${pool.tier_label}) • ${w.label || winId}`,
+                points: [],
+              };
+              windowMap.set(lineId, entry);
+            }
+            entry.points.push({
+              x: tsMs,
+              y: 100 - Math.min(100, Math.max(0, Number(w.usedPercent ?? 0))),
+              windows: [w],
+              accountCount: pt.account_count || pool.latest_account_count || 0,
+            });
+          });
+        });
+        windowMap.forEach((entry) => {
+          if (entry.points.length > 0) {
+            entry.points.sort((a, b) => a.x - b.x);
+            entry.latestY = entry.points[entry.points.length - 1].y;
+            lines.push(entry);
+          }
+        });
+      });
     } else {
-      start = now - rangeMs;
-      bucketCount = state.graphRange === "7d" ? 14 : 12;
+      filteredPools.forEach((pool) => {
+        const pts = (pool.points || [])
+          .map((pt) => ({
+            x: Number(pt.timestamp) * 1000,
+            y: 100 - Math.min(100, Math.max(0, Number(pt.used_percent ?? 0))),
+            windows: Array.isArray(pt.windows) ? pt.windows : [],
+            accountCount: pt.account_count || pool.latest_account_count || 0,
+          }))
+          .sort((a, b) => a.x - b.x);
+        if (pts.length > 0) {
+          lines.push({
+            id: pool.pool_id,
+            providerId: pool.provider_id,
+            label: `${pool.provider_name} • ${pool.tier_label}`,
+            points: pts,
+            latestY: pts[pts.length - 1].y,
+          });
+        }
+      });
     }
-    const bucketMs = Math.max(1, (now - start) / bucketCount);
 
-    const buckets = Array.from({ length: bucketCount }, (_, index) => ({
-      start: start + index * bucketMs,
-      end: start + (index + 1) * bucketMs,
-      totals: {},
-      requests: 0,
-      promptTokens: 0,
-      completionTokens: 0,
-      cacheRead: 0,
-      cacheablePrompt: 0,
-      latencySum: 0,
-      latencyCount: 0,
-      errors: 0,
-    }));
-
-    logs.forEach((log) => {
-      const ts = log.timestamp * 1000;
-      let index = Math.floor((ts - start) / bucketMs);
-      if (index < 0) index = 0;
-      if (index >= bucketCount) index = bucketCount - 1;
-      const bucket = buckets[index];
-      const providerId = log.plugin_id || "load_balancer";
-      const prompt = Number(log.prompt_tokens || 0);
-      const completion = Number(log.completion_tokens || 0);
-      const cacheRead = Number(log.cache_read_input_tokens || 0);
-      const cacheCreated = Number(log.cache_creation_input_tokens || 0);
-
-      bucket.requests += 1;
-      bucket.promptTokens += prompt;
-      bucket.completionTokens += completion;
-      bucket.cacheRead += cacheRead;
-      bucket.cacheablePrompt += Math.max(prompt, cacheRead + cacheCreated);
-      bucket.latencySum += Number(log.latency_ms || 0);
-      bucket.latencyCount += 1;
-      if (log.status !== "success" || (log.status_code && (log.status_code < 200 || log.status_code >= 300))) {
-        bucket.errors += 1;
-      }
-
-      const entry = bucket.totals[providerId] || { requests: 0, tokens: 0, cacheRead: 0, cacheablePrompt: 0, latencySum: 0, latencyCount: 0, errors: 0 };
-      entry.requests += 1;
-      entry.tokens += prompt + completion;
-      entry.cacheRead += cacheRead;
-      entry.cacheablePrompt += Math.max(prompt, cacheRead + cacheCreated);
-      entry.latencySum += Number(log.latency_ms || 0);
-      entry.latencyCount += 1;
-      if (log.status !== "success") entry.errors += 1;
-      bucket.totals[providerId] = entry;
+    const allIds = lines.map((line) => line.id);
+    lines.forEach((line) => {
+      line.color = graphSeriesColor(line.id, allIds);
     });
-
-    return buckets;
+    return lines;
   }
 
-  function bucketMetricValue(bucket, providerId) {
-    const entry = bucket.totals[providerId];
-    if (state.graphMetric === "requests") return entry ? entry.requests : 0;
-    if (state.graphMetric === "cache") {
-      if (!entry || entry.cacheablePrompt <= 0) return null;
-      return (entry.cacheRead / entry.cacheablePrompt) * 100;
+  function formatGraphDateTick(tsMs, spanMs) {
+    const d = new Date(tsMs);
+    const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const mon = months[d.getMonth()];
+    const day = d.getDate();
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    if (spanMs <= 48 * 3600 * 1000) {
+      return `${mon} ${day}, ${hh}:${mm}`;
     }
-    if (state.graphMetric === "latency") {
-      if (!entry || entry.latencyCount <= 0) return null;
-      return entry.latencySum / entry.latencyCount;
-    }
-    return entry ? entry.tokens : 0;
+    return `${mon} ${day}`;
   }
 
-  function bucketMetricTotal(bucket) {
-    if (state.graphMetric === "requests") return bucket.requests;
-    if (state.graphMetric === "cache") {
-      return bucket.cacheablePrompt > 0 ? (bucket.cacheRead / bucket.cacheablePrompt) * 100 : null;
-    }
-    if (state.graphMetric === "latency") {
-      return bucket.latencyCount > 0 ? bucket.latencySum / bucket.latencyCount : null;
-    }
-    return bucket.promptTokens + bucket.completionTokens;
-  }
-
-  function formatCompactNumber(value) {
-    if (value === null || value === undefined || isNaN(value)) return "—";
-    const abs = Math.abs(value);
-    if (abs >= 1e9) return `${(value / 1e9).toFixed(1)}B`;
-    if (abs >= 1e6) return `${(value / 1e6).toFixed(1)}M`;
-    if (abs >= 1e3) return `${(value / 1e3).toFixed(1)}K`;
-    return `${Math.round(value * 10) / 10}`;
-  }
-
-  function metricLabel() {
-    return {
-      tokens: "Tokens",
-      requests: "Requests",
-      cache: "Cache Hit Rate",
-      latency: "Average Latency",
-    }[state.graphMetric];
-  }
-
-  function metricValueLabel(value) {
-    if (value === null || value === undefined) return "—";
-    if (state.graphMetric === "cache") return `${Math.round(value * 10) / 10}%`;
-    if (state.graphMetric === "latency") return `${Math.round(value)} ms`;
-    return formatCompactNumber(value);
-  }
-
-  function renderGraphProviderFilters() {
+  function renderGraphProviderFilters(providers) {
     if (!el.graphProviderFilters) return;
-    const providerIds = Array.from(new Set(state.logs.map((log) => log.plugin_id || "load_balancer"))).sort();
     el.graphProviderFilters.innerHTML = "";
+
+    const validIds = new Set(providers.map((p) => p.id));
+    Array.from(state.graphProviders).forEach((pid) => {
+      if (!validIds.has(pid)) state.graphProviders.delete(pid);
+    });
 
     const allBtn = document.createElement("button");
     allBtn.type = "button";
@@ -4015,17 +4069,18 @@ curl -X POST ${baseUrl}/chat/completions \\
     });
     el.graphProviderFilters.appendChild(allBtn);
 
-    providerIds.forEach((providerId) => {
-      const isActive = state.graphProviders.has(providerId);
+    providers.forEach((p, idx) => {
+      const isActive = state.graphProviders.has(p.id);
+      const dotColor = GRAPH_COLORS[idx % GRAPH_COLORS.length];
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = `status-provider-tab ${isActive ? "active" : ""}`;
-      btn.innerHTML = `<span class="graph-provider-dot" style="background: ${graphProviderColor(providerId)};${isActive ? "" : "opacity:0.55;"}"></span><span>${escapeHtml(graphProviderName(providerId))}</span>`;
+      btn.innerHTML = `<span class="graph-provider-dot" style="background: ${dotColor};${isActive ? "" : "opacity:0.65;"}"></span><span>${escapeHtml(p.name)}</span>`;
       btn.addEventListener("click", () => {
-        if (state.graphProviders.has(providerId)) {
-          state.graphProviders.delete(providerId);
+        if (state.graphProviders.has(p.id)) {
+          state.graphProviders.delete(p.id);
         } else {
-          state.graphProviders.add(providerId);
+          state.graphProviders.add(p.id);
         }
         renderGraphView();
       });
@@ -4033,74 +4088,136 @@ curl -X POST ${baseUrl}/chat/completions \\
     });
   }
 
-  function renderGraphKpis(logs) {
-    const requests = logs.length;
-    const successes = logs.filter((log) => log.status === "success").length;
-    const successRate = requests > 0 ? Math.round((successes / requests) * 1000) / 10 : 100;
-    const promptTokens = logs.reduce((sum, log) => sum + Number(log.prompt_tokens || 0), 0);
-    const completionTokens = logs.reduce((sum, log) => sum + Number(log.completion_tokens || 0), 0);
-    const cacheRead = logs.reduce((sum, log) => sum + Number(log.cache_read_input_tokens || 0), 0);
-    const cacheable = logs.reduce((sum, log) => sum + Math.max(Number(log.prompt_tokens || 0), Number(log.cache_read_input_tokens || 0) + Number(log.cache_creation_input_tokens || 0)), 0);
-    const cacheRate = cacheable > 0 ? Math.round((cacheRead / cacheable) * 1000) / 10 : 0;
-    const latency = requests > 0
-      ? logs.reduce((sum, log) => sum + Number(log.latency_ms || 0), 0) / requests
-      : 0;
-    const errors = logs.filter((log) => log.status !== "success").length;
+  function renderGraphKpis(filteredPools) {
+    const poolCount = filteredPools.length;
+    const providerCount = new Set(filteredPools.map((p) => p.provider_id)).size;
 
-    if (el.graphKpiRequests) el.graphKpiRequests.textContent = String(requests);
-    if (el.graphKpiSuccess) el.graphKpiSuccess.textContent = `${successRate}% success`;
-    if (el.graphKpiTokens) el.graphKpiTokens.textContent = formatCompactNumber(promptTokens + completionTokens);
-    if (el.graphKpiTokensSub) el.graphKpiTokensSub.textContent = `${formatCompactNumber(promptTokens)} in / ${formatCompactNumber(completionTokens)} out`;
-    if (el.graphKpiCache) el.graphKpiCache.textContent = `${cacheRate}%`;
-    if (el.graphKpiCacheSub) el.graphKpiCacheSub.textContent = `${formatCompactNumber(cacheRead)} cached tokens`;
-    if (el.graphKpiLatency) el.graphKpiLatency.textContent = `${Math.round(latency)} ms`;
-    if (el.graphKpiErrors) el.graphKpiErrors.textContent = `${errors} error${errors === 1 ? "" : "s"}`;
+    const remainingValues = filteredPools
+      .map((p) => 100 - Number(p.latest_used_percent))
+      .filter((v) => !isNaN(v));
+    const avgRemaining = remainingValues.length
+      ? remainingValues.reduce((sum, v) => sum + v, 0) / remainingValues.length
+      : 0;
+
+    // Bars/graph show remaining capacity, so the most depleted pool is the
+    // one with the lowest remaining percentage.
+    let lowestPool = null;
+    filteredPools.forEach((p) => {
+      if (!lowestPool || Number(p.latest_used_percent) > Number(lowestPool.latest_used_percent)) {
+        lowestPool = p;
+      }
+    });
+
+    const totalPoints = filteredPools.reduce(
+      (sum, p) => sum + (Array.isArray(p.points) ? p.points.length : 0),
+      0
+    );
+    const latestTs = filteredPools.reduce(
+      (maxTs, p) => Math.max(maxTs, Number(p.latest_timestamp || 0)),
+      0
+    );
+
+    if (el.graphKpiPools) el.graphKpiPools.textContent = String(poolCount);
+    if (el.graphKpiProviders) {
+      el.graphKpiProviders.textContent = `${providerCount} metered provider${providerCount === 1 ? "" : "s"}`;
+    }
+    if (el.graphKpiAvgUsage) {
+      el.graphKpiAvgUsage.textContent = `${Math.round(avgRemaining * 10) / 10}%`;
+    }
+    if (el.graphKpiPeakUsage) {
+      el.graphKpiPeakUsage.textContent = lowestPool
+        ? `${Math.round((100 - Number(lowestPool.latest_used_percent)) * 10) / 10}%`
+        : "100%";
+    }
+    if (el.graphKpiPeakName) {
+      el.graphKpiPeakName.textContent = lowestPool
+        ? `${lowestPool.provider_name} • ${lowestPool.tier_label} (${Math.round(Number(lowestPool.latest_used_percent) * 10) / 10}% used)`
+        : "—";
+    }
+    if (el.graphKpiPoints) el.graphKpiPoints.textContent = String(totalPoints);
+    if (el.graphKpiLatest) {
+      el.graphKpiLatest.textContent = latestTs > 0
+        ? `Latest: ${new Date(latestTs * 1000).toLocaleString()}`
+        : "No samples yet";
+    }
   }
 
-  function renderGraphTimeseries(logs) {
+  function renderGraphTimeseries(filteredPools) {
     if (!el.graphTimeseriesContainer) return;
     const container = el.graphTimeseriesContainer;
     container.innerHTML = "";
 
-    if (logs.length === 0) {
-      container.innerHTML = `<div class="graph-empty-state">No requests match this provider filter and time range yet.</div>`;
+    const lines = buildXyChartLines(filteredPools);
+    if (lines.length === 0) {
+      container.innerHTML = `<div class="graph-empty-state">No percentage usage history recorded for this filter and range yet.</div>`;
       if (el.graphTimeseriesLegend) el.graphTimeseriesLegend.innerHTML = "";
       return;
     }
 
-    const buckets = graphBuckets(logs);
-    const providerIds = Array.from(new Set(logs.map((log) => log.plugin_id || "load_balancer"))).sort();
-
     if (el.graphTimeseriesLegend) {
-      el.graphTimeseriesLegend.innerHTML = providerIds.map((providerId) => `
-        <span class="graph-legend-item">
-          <span class="graph-legend-swatch" style="background: ${graphProviderColor(providerId)};"></span>
-          <span>${escapeHtml(graphProviderName(providerId))}</span>
-        </span>
-      `).join("");
+      el.graphTimeseriesLegend.innerHTML = "";
+      lines.forEach((line) => {
+        const isHidden = state.graphHiddenSeries.has(line.id);
+        const item = document.createElement("button");
+        item.type = "button";
+        item.className = `graph-legend-item ${isHidden ? "is-dimmed" : ""}`;
+        item.title = isHidden ? "Click to show series" : "Click to hide series";
+        item.innerHTML = `
+          <span class="graph-legend-swatch" style="background: ${line.color};"></span>
+          <span>${escapeHtml(line.label)}</span>
+          <span style="font-family: var(--font-mono); color: var(--ink-muted);">${Math.round(line.latestY * 10) / 10}% left</span>
+        `;
+        item.addEventListener("click", () => {
+          if (state.graphHiddenSeries.has(line.id)) {
+            state.graphHiddenSeries.delete(line.id);
+          } else {
+            state.graphHiddenSeries.add(line.id);
+          }
+          renderGraphTimeseries(filteredPools);
+        });
+        el.graphTimeseriesLegend.appendChild(item);
+      });
     }
 
-    const width = 860;
-    const height = 270;
-    const padLeft = 48;
-    const padRight = 14;
-    const padTop = 14;
-    const padBottom = 26;
+    const activeLines = lines.filter((line) => !state.graphHiddenSeries.has(line.id));
+    if (activeLines.length === 0) {
+      container.innerHTML = `<div class="graph-empty-state">All series are hidden. Click a legend badge above to show one.</div>`;
+      return;
+    }
+
+    let minX = Infinity;
+    let maxX = -Infinity;
+    activeLines.forEach((line) => {
+      line.points.forEach((pt) => {
+        if (pt.x < minX) minX = pt.x;
+        if (pt.x > maxX) maxX = pt.x;
+      });
+    });
+
+    const nowMs = Date.now();
+    const rangeMs = state.graphRange === "all" ? null : GRAPH_RANGE_MS[state.graphRange];
+    if (rangeMs !== null) {
+      minX = Math.min(minX, nowMs - rangeMs);
+      maxX = Math.max(maxX, nowMs);
+    } else if (maxX - minX < 60 * 1000) {
+      const center = maxX;
+      minX = center - 30 * 60 * 1000;
+      maxX = center + 30 * 60 * 1000;
+    }
+    const spanX = Math.max(1, maxX - minX);
+
+    const stageInnerW = container.clientWidth > 80 ? container.clientWidth - 40 : 880;
+    const width = Math.max(520, Math.round(stageInnerW));
+    const height = 310;
+    const padLeft = 58;
+    const padRight = 22;
+    const padTop = 16;
+    const padBottom = 46;
     const plotW = width - padLeft - padRight;
     const plotH = height - padTop - padBottom;
 
-    const isLineMetric = state.graphMetric === "cache" || state.graphMetric === "latency";
-    let maxValue = 0;
-    buckets.forEach((bucket) => {
-      if (isLineMetric) {
-        const value = bucketMetricTotal(bucket);
-        if (value !== null && value > maxValue) maxValue = value;
-      } else {
-        const total = providerIds.reduce((sum, providerId) => sum + (bucketMetricValue(bucket, providerId) || 0), 0);
-        if (total > maxValue) maxValue = total;
-      }
-    });
-    if (maxValue <= 0) maxValue = 1;
+    const toSvgX = (tsMs) => padLeft + ((tsMs - minX) / spanX) * plotW;
+    const toSvgY = (pct) => padTop + plotH - (Math.min(100, Math.max(0, pct)) / 100) * plotH;
 
     const svgNs = "http://www.w3.org/2000/svg";
     const svg = document.createElementNS(svgNs, "svg");
@@ -4116,224 +4233,294 @@ curl -X POST ${baseUrl}/chat/completions \\
       return node;
     };
 
-    // Gridlines + y labels
-    const gridSteps = 4;
-    for (let step = 0; step <= gridSteps; step += 1) {
-      const y = padTop + plotH - (plotH * step) / gridSteps;
+    // Y-axis gridlines & labels (0% .. 100%)
+    [0, 25, 50, 75, 100].forEach((pct) => {
+      const y = toSvgY(pct);
       add("line", {
-        x1: padLeft, y1: y, x2: width - padRight, y2: y,
-        stroke: "rgba(255,255,255,0.07)", "stroke-width": 1,
+        x1: padLeft,
+        y1: y,
+        x2: width - padRight,
+        y2: y,
+        stroke: pct === 0 ? "rgba(255,255,255,0.22)" : "rgba(255,255,255,0.07)",
+        "stroke-width": 1,
       });
-      const value = (maxValue * step) / gridSteps;
-      const label = state.graphMetric === "cache"
-        ? `${Math.round(value)}%`
-        : state.graphMetric === "latency"
-          ? `${Math.round(value)}ms`
-          : formatCompactNumber(value);
       add("text", {
-        x: padLeft - 8, y: y + 3.5, "text-anchor": "end",
-        fill: "#71717a", "font-size": "10", "font-family": "var(--font-mono)",
-      }, label);
+        x: padLeft - 10,
+        y: y + 3.5,
+        "text-anchor": "end",
+        fill: "#a1a1aa",
+        "font-size": "10.5",
+        "font-family": "var(--font-mono)",
+      }, `${pct}%`);
+    });
+
+    // Y-axis line & title
+    add("line", {
+      x1: padLeft,
+      y1: padTop,
+      x2: padLeft,
+      y2: padTop + plotH,
+      stroke: "rgba(255,255,255,0.22)",
+      "stroke-width": 1,
+    });
+    add("text", {
+      x: 14,
+      y: padTop + plotH / 2,
+      transform: `rotate(-90 14 ${padTop + plotH / 2})`,
+      "text-anchor": "middle",
+      fill: "#71717a",
+      "font-size": "10.5",
+      "font-family": "var(--font-sans)",
+    }, "Remaining %");
+
+    // X-axis vertical gridlines & Date ticks
+    const xSteps = 5;
+    for (let step = 0; step <= xSteps; step += 1) {
+      const ts = minX + (spanX * step) / xSteps;
+      const x = toSvgX(ts);
+      if (step > 0 && step < xSteps) {
+        add("line", {
+          x1: x,
+          y1: padTop,
+          x2: x,
+          y2: padTop + plotH,
+          stroke: "rgba(255,255,255,0.05)",
+          "stroke-width": 1,
+          "stroke-dasharray": "3 3",
+        });
+      }
+      const anchor = step === 0 ? "start" : step === xSteps ? "end" : "middle";
+      add("text", {
+        x,
+        y: padTop + plotH + 17,
+        "text-anchor": anchor,
+        fill: "#a1a1aa",
+        "font-size": "10",
+        "font-family": "var(--font-mono)",
+      }, formatGraphDateTick(ts, spanX));
     }
 
-    const slotW = plotW / buckets.length;
-    const barGap = Math.min(3, slotW * 0.18);
-    const barW = Math.max(1, slotW - barGap);
+    // X-axis title
+    add("text", {
+      x: padLeft + plotW / 2,
+      y: height - 6,
+      "text-anchor": "middle",
+      fill: "#71717a",
+      "font-size": "10.5",
+      "font-family": "var(--font-sans)",
+    }, "Date");
 
-    if (!isLineMetric) {
-      buckets.forEach((bucket, index) => {
-        const x = padLeft + index * slotW + barGap / 2;
-        let stackY = padTop + plotH;
-        providerIds.forEach((providerId) => {
-          const value = bucketMetricValue(bucket, providerId) || 0;
-          if (value <= 0) return;
-          const h = Math.max(0.4, (value / maxValue) * plotH);
-          stackY -= h;
-          add("rect", {
-            x, y: stackY, width: barW, height: h,
-            fill: graphProviderColor(providerId),
-            opacity: 0.88,
-            rx: Math.min(2, barW / 3),
-          });
+    // Plot XY series lines + point markers
+    activeLines.forEach((line) => {
+      if (line.points.length === 1) {
+        const pt = line.points[0];
+        const x = toSvgX(pt.x);
+        const y = toSvgY(pt.y);
+        add("line", {
+          x1: padLeft,
+          y1: y,
+          x2: width - padRight,
+          y2: y,
+          stroke: line.color,
+          "stroke-width": 1.25,
+          "stroke-dasharray": "4 4",
+          opacity: 0.45,
         });
-      });
-    } else {
-      providerIds.forEach((providerId) => {
-        const points = [];
-        buckets.forEach((bucket, index) => {
-          const value = bucketMetricValue(bucket, providerId);
-          if (value === null) return;
-          const x = padLeft + index * slotW + slotW / 2;
-          const y = padTop + plotH - (value / maxValue) * plotH;
-          points.push(`${x.toFixed(1)},${y.toFixed(1)}`);
+        add("circle", {
+          cx: x,
+          cy: y,
+          r: 4.5,
+          fill: line.color,
+          stroke: "#151519",
+          "stroke-width": 1.5,
         });
-        if (points.length === 0) return;
+      } else {
+        const coords = line.points
+          .map((pt) => `${toSvgX(pt.x).toFixed(1)},${toSvgY(pt.y).toFixed(1)}`)
+          .join(" ");
         add("polyline", {
-          points: points.join(" "),
+          points: coords,
           fill: "none",
-          stroke: graphProviderColor(providerId),
-          "stroke-width": 2,
+          stroke: line.color,
+          "stroke-width": 2.2,
           "stroke-linejoin": "round",
           "stroke-linecap": "round",
         });
-        buckets.forEach((bucket, index) => {
-          const value = bucketMetricValue(bucket, providerId);
-          if (value === null) return;
-          const x = padLeft + index * slotW + slotW / 2;
-          const y = padTop + plotH - (value / maxValue) * plotH;
+        line.points.forEach((pt) => {
           add("circle", {
-            cx: x, cy: y, r: 2.4,
-            fill: graphProviderColor(providerId),
-            stroke: "#151519", "stroke-width": 1,
+            cx: toSvgX(pt.x),
+            cy: toSvgY(pt.y),
+            r: line.points.length > 40 ? 2 : 3.2,
+            fill: line.color,
+            stroke: "#151519",
+            "stroke-width": 1,
           });
         });
-      });
-    }
-
-    // X labels (max ~7)
-    const labelEvery = Math.max(1, Math.ceil(buckets.length / 7));
-    buckets.forEach((bucket, index) => {
-      if (index % labelEvery !== 0 && index !== buckets.length - 1) return;
-      const x = padLeft + index * slotW + slotW / 2;
-      const date = new Date(bucket.start);
-      const label = state.graphRange === "7d" || state.graphRange === "all"
-        ? `${date.getMonth() + 1}/${date.getDate()} ${String(date.getHours()).padStart(2, "0")}:00`
-        : `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
-      add("text", {
-        x, y: height - 8, "text-anchor": "middle",
-        fill: "#71717a", "font-size": "10", "font-family": "var(--font-mono)",
-      }, label);
+      }
     });
 
-    // Hover columns
+    // Crosshair + active focus dots + tooltip
+    const crosshair = add("line", {
+      x1: padLeft,
+      y1: padTop,
+      x2: padLeft,
+      y2: padTop + plotH,
+      stroke: "rgba(255,255,255,0.35)",
+      "stroke-width": 1,
+      "stroke-dasharray": "3 3",
+      "pointer-events": "none",
+      visibility: "hidden",
+    });
+
+    const hoverDotsLayer = add("g", { "pointer-events": "none" });
     const tooltip = document.createElement("div");
     tooltip.className = "graph-tooltip";
     tooltip.hidden = true;
 
-    buckets.forEach((bucket, index) => {
-      const hover = document.createElementNS(svgNs, "rect");
-      hover.setAttribute("x", padLeft + index * slotW);
-      hover.setAttribute("y", padTop);
-      hover.setAttribute("width", slotW);
-      hover.setAttribute("height", plotH);
-      hover.setAttribute("fill", "transparent");
-      hover.style.cursor = "crosshair";
-      hover.addEventListener("mousemove", (event) => {
-        const stageRect = container.getBoundingClientRect();
-        const rows = providerIds
-          .map((providerId) => ({ providerId, value: bucketMetricValue(bucket, providerId) }))
-          .filter((row) => row.value !== null && row.value !== undefined && row.value !== 0)
-          .sort((a, b) => (b.value || 0) - (a.value || 0));
-        const timeLabel = new Date(bucket.start).toLocaleString();
-        tooltip.innerHTML = `
-          <div class="graph-tooltip-title">${escapeHtml(timeLabel)}</div>
-          ${rows.length === 0 ? `<div class="graph-tooltip-row"><span style="color: var(--ink-muted);">No activity</span></div>` : rows.map((row) => `
+    const hitRect = add("rect", {
+      x: padLeft,
+      y: padTop,
+      width: plotW,
+      height: plotH,
+      fill: "transparent",
+    });
+    hitRect.style.cursor = "crosshair";
+
+    const clientToSvgX = (clientX, clientY) => {
+      const ctm = typeof svg.getScreenCTM === "function" ? svg.getScreenCTM() : null;
+      if (ctm && ctm.a) {
+        if (typeof svg.createSVGPoint === "function") {
+          try {
+            const pt = svg.createSVGPoint();
+            pt.x = clientX;
+            pt.y = clientY;
+            return pt.matrixTransform(ctm.inverse()).x;
+          } catch (_err) {
+            // Fall through to linear CTM / preserveAspectRatio calculation.
+          }
+        }
+        return (clientX - ctm.e) / ctm.a;
+      }
+      const svgRect = svg.getBoundingClientRect();
+      const scale = Math.max(1e-6, Math.min(svgRect.width / width, svgRect.height / height));
+      const offsetX = (svgRect.width - width * scale) / 2;
+      return (clientX - svgRect.left - offsetX) / scale;
+    };
+
+    const findNearestPoint = (pts, targetMs) => {
+      let best = pts[0];
+      let bestDist = Math.abs(pts[0].x - targetMs);
+      for (let i = 1; i < pts.length; i += 1) {
+        const dist = Math.abs(pts[i].x - targetMs);
+        if (dist < bestDist) {
+          best = pts[i];
+          bestDist = dist;
+        }
+      }
+      return best;
+    };
+
+    hitRect.addEventListener("mousemove", (event) => {
+      const stageRect = container.getBoundingClientRect();
+      const relX = clientToSvgX(event.clientX, event.clientY);
+      const clampedX = Math.min(width - padRight, Math.max(padLeft, relX));
+      const targetMs = minX + ((clampedX - padLeft) / plotW) * spanX;
+
+      crosshair.setAttribute("x1", clampedX.toFixed(1));
+      crosshair.setAttribute("x2", clampedX.toFixed(1));
+      crosshair.setAttribute("visibility", "visible");
+      hoverDotsLayer.innerHTML = "";
+
+      const entries = activeLines.map((line) => {
+        const pt = findNearestPoint(line.points, targetMs);
+        const cx = toSvgX(pt.x);
+        const cy = toSvgY(pt.y);
+        const dot = document.createElementNS(svgNs, "circle");
+        dot.setAttribute("cx", cx.toFixed(1));
+        dot.setAttribute("cy", cy.toFixed(1));
+        dot.setAttribute("r", "4.8");
+        dot.setAttribute("fill", line.color);
+        dot.setAttribute("stroke", "#ffffff");
+        dot.setAttribute("stroke-width", "1.5");
+        hoverDotsLayer.appendChild(dot);
+        return { line, pt };
+      });
+
+      entries.sort((a, b) => b.pt.y - a.pt.y);
+      const displayTime = entries.length === 1
+        ? new Date(entries[0].pt.x).toLocaleString()
+        : new Date(targetMs).toLocaleString();
+
+      tooltip.innerHTML = `
+        <div class="graph-tooltip-title">${escapeHtml(displayTime)}</div>
+        ${entries.map(({ line, pt }) => {
+          const winLine = state.graphSeriesMode === "pooled" && pt.windows && pt.windows.length > 1
+            ? `<div style="font-size: 10px; color: var(--ink-muted); padding-left: 15px; margin-bottom: 3px;">${pt.windows.map((w) => `${escapeHtml(w.label)}: ${Math.round((100 - Number(w.usedPercent || 0)) * 10) / 10}% left`).join(" · ")}</div>`
+            : "";
+          return `
             <div class="graph-tooltip-row">
               <span style="display: inline-flex; align-items: center; gap: 6px; min-width: 0;">
-                <span class="graph-legend-swatch" style="background: ${graphProviderColor(row.providerId)};"></span>
-                <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(graphProviderName(row.providerId))}</span>
+                <span class="graph-legend-swatch" style="background: ${line.color};"></span>
+                <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(line.label)}</span>
               </span>
-              <strong>${escapeHtml(metricValueLabel(row.value))}</strong>
+              <strong>${Math.round(pt.y * 10) / 10}% left</strong>
             </div>
-          `).join("")}
-          <div class="graph-tooltip-row" style="border-top: 1px solid var(--border-subtle); margin-top: 4px; padding-top: 4px;">
-            <span style="color: var(--ink-muted);">Total</span>
-            <strong>${escapeHtml(metricValueLabel(bucketMetricTotal(bucket)))}</strong>
-          </div>
-        `;
-        tooltip.hidden = false;
-        const left = Math.min(stageRect.width - 200, Math.max(6, event.clientX - stageRect.left + 14));
-        const top = Math.max(6, event.clientY - stageRect.top - 12);
-        tooltip.style.left = `${left}px`;
-        tooltip.style.top = `${top}px`;
-      });
-      hover.addEventListener("mouseleave", () => {
-        tooltip.hidden = true;
-      });
-      svg.appendChild(hover);
+            ${winLine}
+          `;
+        }).join("")}
+      `;
+      tooltip.hidden = false;
+      const tipW = tooltip.offsetWidth || 220;
+      const rawLeft = event.clientX - stageRect.left + 14;
+      const left = rawLeft + tipW > stageRect.width - 8
+        ? Math.max(8, event.clientX - stageRect.left - tipW - 14)
+        : Math.max(8, rawLeft);
+      const top = Math.max(8, event.clientY - stageRect.top - 16);
+      tooltip.style.left = `${left}px`;
+      tooltip.style.top = `${top}px`;
+    });
+
+    hitRect.addEventListener("mouseleave", () => {
+      crosshair.setAttribute("visibility", "hidden");
+      hoverDotsLayer.innerHTML = "";
+      tooltip.hidden = true;
     });
 
     container.appendChild(svg);
     container.appendChild(tooltip);
   }
 
-  function renderGraphPoolCapacity() {
+  function renderGraphPoolCapacity(filteredPools) {
     if (!el.graphPoolCapacityContainer) return;
     const container = el.graphPoolCapacityContainer;
     container.innerHTML = "";
 
-    const accountsToDisplay = currentStatusAccounts();
-    const { pools } = buildUsagePools(accountsToDisplay, getQuotaDataMap());
     if (el.graphPoolCountBadge) {
-      el.graphPoolCountBadge.textContent = `${pools.length} pool${pools.length === 1 ? "" : "s"}`;
+      el.graphPoolCountBadge.textContent = `${filteredPools.length} pool${filteredPools.length === 1 ? "" : "s"}`;
     }
 
-    const visiblePools = pools.filter((pool) => pool.poolRemaining !== null);
-    if (visiblePools.length === 0) {
-      container.innerHTML = `<div class="graph-empty-state" style="min-height: 120px;">No live quota windows reported.</div>`;
+    if (filteredPools.length === 0) {
+      container.innerHTML = `<div class="graph-empty-state" style="min-height: 120px;">No percentage-metered pools match this filter.</div>`;
       return;
     }
 
-    visiblePools.forEach((pool) => {
-      const pct = Math.round(pool.poolRemaining * 100);
+    filteredPools.forEach((pool) => {
+      const usedPct = Math.min(100, Math.max(0, Math.round(Number(pool.latest_used_percent || 0) * 10) / 10));
+      const remPct = Math.round((100 - usedPct) * 10) / 10;
+      const barColor = quotaBarColor(remPct);
       const row = document.createElement("div");
       row.className = "graph-hbar-row";
       row.innerHTML = `
         <div class="graph-hbar-head">
           <span class="graph-hbar-label">
-            <span class="pool-tier-badge ${pool.tierPro ? "is-pro" : ""}" style="font-size: 10px;">${escapeHtml(pool.tierLabel)}</span>
-            <span class="truncate">${escapeHtml(pool.providerName)}</span>
-            <span class="pool-count-pill">×${pool.accountTotal}</span>
+            <span class="pool-tier-badge ${pool.paid ? "is-pro" : ""}" style="font-size: 10px;">${escapeHtml(pool.tier_label)}</span>
+            <span class="truncate">${escapeHtml(pool.provider_name)}</span>
+            ${pool.latest_account_count > 0 ? `<span class="pool-count-pill">×${pool.latest_account_count}</span>` : ""}
           </span>
-          <span class="graph-hbar-value" style="color: ${quotaBarColor(pct)};">${pct}% left</span>
+          <span class="graph-hbar-value" style="color: ${barColor};">${remPct}% left · ${usedPct}% used</span>
         </div>
         <div class="graph-hbar-track">
-          <div class="graph-hbar-fill" style="width: ${pct}%; background: ${quotaBarColor(pct)};"></div>
-        </div>
-      `;
-      container.appendChild(row);
-    });
-  }
-
-  function renderGraphProviderBreakdown(logs) {
-    if (!el.graphProviderBreakdownContainer) return;
-    const container = el.graphProviderBreakdownContainer;
-    container.innerHTML = "";
-    if (el.graphBreakdownBadge) {
-      el.graphBreakdownBadge.textContent = "Requests & Tokens";
-    }
-
-    if (logs.length === 0) {
-      container.innerHTML = `<div class="graph-empty-state" style="min-height: 120px;">No request activity in this range.</div>`;
-      return;
-    }
-
-    const byProvider = new Map();
-    logs.forEach((log) => {
-      const providerId = log.plugin_id || "load_balancer";
-      const entry = byProvider.get(providerId) || { requests: 0, tokens: 0 };
-      entry.requests += 1;
-      entry.tokens += Number(log.prompt_tokens || 0) + Number(log.completion_tokens || 0);
-      byProvider.set(providerId, entry);
-    });
-
-    const rows = Array.from(byProvider.entries()).sort((a, b) => b[1].tokens - a[1].tokens);
-    const maxTokens = Math.max(1, ...rows.map(([, entry]) => entry.tokens));
-
-    rows.forEach(([providerId, entry]) => {
-      const share = Math.round((entry.tokens / maxTokens) * 100);
-      const row = document.createElement("div");
-      row.className = "graph-hbar-row";
-      row.innerHTML = `
-        <div class="graph-hbar-head">
-          <span class="graph-hbar-label">
-            <span class="graph-legend-swatch" style="background: ${graphProviderColor(providerId)};"></span>
-            <span class="truncate">${escapeHtml(graphProviderName(providerId))}</span>
-          </span>
-          <span class="graph-hbar-value">${entry.requests} req · ${formatCompactNumber(entry.tokens)} tok</span>
-        </div>
-        <div class="graph-hbar-track">
-          <div class="graph-hbar-fill" style="width: ${share}%; background: ${graphProviderColor(providerId)};"></div>
+          <div class="graph-hbar-fill" style="width: ${remPct}%; background: ${barColor};"></div>
         </div>
       `;
       container.appendChild(row);
@@ -4342,27 +4529,33 @@ curl -X POST ${baseUrl}/chat/completions \\
 
   function renderGraphView() {
     if (!el.statusViewGraph) return;
-    renderGraphProviderFilters();
-    const logs = graphLogs();
-    renderGraphKpis(logs);
+    const allPoolSeries = graphPoolSeriesList();
+    const providers = graphAvailableProviders(allPoolSeries);
+    renderGraphProviderFilters(providers);
 
-    if (el.graphChartTitle) el.graphChartTitle.textContent = `${metricLabel()} Over Time`;
+    const filteredPools = graphFilteredPoolSeries(allPoolSeries);
+    renderGraphKpis(filteredPools);
+
+    if (el.graphChartTitle) {
+      el.graphChartTitle.textContent = state.graphSeriesMode === "windows"
+        ? "Window Remaining % Over Date"
+        : "Remaining % Over Date";
+    }
     if (el.graphChartSubtitle) {
       const count = state.graphProviders.size;
       el.graphChartSubtitle.textContent = count === 0
-        ? "All Providers"
+        ? "All Metered Providers"
         : count === 1
           ? graphProviderName(Array.from(state.graphProviders)[0])
           : `${count} providers`;
     }
 
-    renderGraphTimeseries(logs);
-    renderGraphPoolCapacity();
-    renderGraphProviderBreakdown(logs);
+    renderGraphTimeseries(filteredPools);
+    renderGraphPoolCapacity(filteredPools);
 
-    if (el.graphMetricTabs) {
-      el.graphMetricTabs.querySelectorAll(".graph-seg-btn").forEach((btn) => {
-        btn.classList.toggle("active", btn.dataset.metric === state.graphMetric);
+    if (el.graphSeriesTabs) {
+      el.graphSeriesTabs.querySelectorAll(".graph-seg-btn").forEach((btn) => {
+        btn.classList.toggle("active", btn.dataset.series === state.graphSeriesMode);
       });
     }
     if (el.graphRangeTabs) {
@@ -4390,7 +4583,10 @@ curl -X POST ${baseUrl}/chat/completions \\
       });
     }
     if (state.statusView === "graph") {
-      renderGraphView();
+      if (state.usageHistory) renderGraphView();
+      fetchUsageHistory(false).then(() => {
+        if (state.statusView === "graph") renderGraphView();
+      });
     }
   }
 
@@ -4400,11 +4596,12 @@ curl -X POST ${baseUrl}/chat/completions \\
     });
   }
 
-  if (el.graphMetricTabs) {
-    el.graphMetricTabs.addEventListener("click", (e) => {
+  if (el.graphSeriesTabs) {
+    el.graphSeriesTabs.addEventListener("click", (e) => {
       const btn = e.target.closest(".graph-seg-btn");
       if (!btn) return;
-      state.graphMetric = btn.dataset.metric || "tokens";
+      state.graphSeriesMode = btn.dataset.series || "pooled";
+      state.graphHiddenSeries.clear();
       renderGraphView();
     });
   }
@@ -4414,7 +4611,7 @@ curl -X POST ${baseUrl}/chat/completions \\
       const btn = e.target.closest(".graph-seg-btn");
       if (!btn) return;
       state.graphRange = btn.dataset.range || "all";
-      renderGraphView();
+      fetchUsageHistory(false).then(() => renderGraphView());
     });
   }
 

@@ -16,7 +16,7 @@ from llmproxy.core.interface import BasePlugin
 from llmproxy.core.manager import plugin_manager
 from llmproxy.core.multimodal import normalize_message_content
 from llmproxy.core.security import redact_account, redact_api_key, require_admin, sanitize_ssl_env
-from llmproxy.core.usage import stored_usage_limits
+from llmproxy.core.usage import build_usage_pools, stored_usage_limits
 from llmproxy.dashboard.loader import (
     apply_persisted_config_to_plugin,
     find_plugin_file_path,
@@ -1323,6 +1323,10 @@ async def get_antigravity_all_status():
             })
         else:
             items.append(item)
+    _record_provider_pools(
+        accounts,
+        {item["account_id"]: item.get("quota") for item in items},
+    )
     return {"accounts": items}
 
 
@@ -1514,6 +1518,10 @@ async def get_codex_all_status():
             })
         else:
             items.append(item)
+    _record_provider_pools(
+        accounts,
+        {item["account_id"]: item.get("quota") for item in items},
+    )
     return {"accounts": items}
 
 
@@ -1682,6 +1690,10 @@ async def get_openrouter_all_status():
             })
         else:
             items.append(item)
+    _record_provider_pools(
+        accounts,
+        {item["account_id"]: item.get("credits") for item in items},
+    )
     return {"accounts": items}
 
 
@@ -1846,6 +1858,10 @@ async def get_opencode_go_all_status():
             })
         else:
             items.append(item)
+    _record_provider_pools(
+        accounts,
+        {item["account_id"]: item.get("quota") for item in items},
+    )
     return {"accounts": items}
 
 
@@ -1930,7 +1946,161 @@ async def get_provider_usage_status():
             )
         elif item is not None:
             items.append(item)
+    _record_provider_pools(
+        accounts,
+        {item["account_id"]: item.get("quota") for item in items},
+    )
     return {"accounts": items}
+
+
+def _record_provider_pools(
+    accounts: List[Account],
+    quotas_by_id: Dict[str, Optional[Dict[str, Any]]],
+    timestamp: Optional[float] = None,
+) -> int:
+    """Aggregate quotas for ``accounts`` into pools and record % usage history."""
+    tracked = [
+        acc
+        for acc in accounts
+        if not getattr(acc, "disable_usage_tracking", False)
+    ]
+    if not tracked:
+        return 0
+    provider_ids = {acc.provider_id for acc in tracked}
+    names: Dict[str, str] = {}
+    pinned: Dict[str, bool] = {}
+    for pid in provider_ids:
+        plugin = plugin_manager.get_plugin(pid)
+        cfg = plugin_manager.configs.get(pid) or {}
+        meta = getattr(plugin, "metadata", None)
+        names[pid] = getattr(meta, "name", None) or pid
+        pin = cfg.get("pinned") if isinstance(cfg, dict) else None
+        if pin is None:
+            pin = getattr(meta, "pinned", False)
+        pinned[pid] = bool(pin)
+
+    pools = build_usage_pools(
+        tracked,
+        quotas_by_id,
+        provider_names=names,
+        provider_pinned=pinned,
+    )
+    return plugin_manager.record_usage_pools(pools, timestamp=timestamp)
+
+
+async def collect_all_usage_pools() -> int:
+    """Poll live quotas for all enabled metered providers and record usage % history."""
+    accounts = [
+        acc
+        for acc in plugin_manager.get_accounts()
+        if not getattr(acc, "disable_usage_tracking", False)
+    ]
+    if not accounts:
+        return 0
+
+    def _is_enabled(provider_id: str) -> bool:
+        plugin = plugin_manager.get_plugin(provider_id)
+        cfg = plugin_manager.configs.get(provider_id) or {}
+        if isinstance(cfg, dict) and cfg.get("enabled") is not None:
+            return bool(cfg["enabled"])
+        return bool(plugin.metadata.enabled) if plugin is not None else True
+
+    def _variables_for(provider_id: str) -> Dict[str, Any]:
+        cfg = plugin_manager.configs.get(provider_id) or {}
+        variables = cfg.get("variables") if isinstance(cfg, dict) else {}
+        return variables if isinstance(variables, dict) else {}
+
+    active_accounts = [acc for acc in accounts if _is_enabled(acc.provider_id)]
+    if not active_accounts:
+        return 0
+
+    async def fetch_one(acc: Account) -> Optional[Dict[str, Any]]:
+        try:
+            if acc.provider_id == "antigravity":
+                return await fetch_antigravity_quota(acc)
+            if acc.provider_id == "codex":
+                return await fetch_codex_quota(acc)
+            if acc.provider_id == "openrouter":
+                return await fetch_openrouter_credits(acc)
+            if acc.provider_id == "opencode_go":
+                return await fetch_opencode_go_quota(acc)
+        except Exception:
+            return None
+
+        plugin = plugin_manager.get_plugin(acc.provider_id)
+        if plugin is None or not getattr(plugin.metadata, "supports_usage_meter", False):
+            return None
+        stored = stored_usage_limits(acc)
+        if stored is not None:
+            return stored
+        implementation = getattr(type(plugin), "fetch_usage_quota", None)
+        if implementation is None or implementation is BasePlugin.fetch_usage_quota:
+            return None
+        try:
+            quota = await plugin.fetch_usage_quota(acc, _variables_for(acc.provider_id))
+            return quota if isinstance(quota, dict) else None
+        except Exception:
+            return None
+
+    results = await asyncio.gather(
+        *(fetch_one(acc) for acc in active_accounts),
+        return_exceptions=True,
+    )
+    quotas: Dict[str, Optional[Dict[str, Any]]] = {}
+    for acc, result in zip(active_accounts, results):
+        quotas[acc.id] = None if isinstance(result, Exception) else result
+
+    return _record_provider_pools(active_accounts, quotas)
+
+
+_USAGE_HISTORY_RANGES: Dict[str, Optional[float]] = {
+    "1h": 3600.0,
+    "6h": 6 * 3600.0,
+    "24h": 24 * 3600.0,
+    "7d": 7 * 86400.0,
+    "30d": 30 * 86400.0,
+    "all": None,
+}
+
+
+@router.get("/usage/history")
+async def get_usage_history(
+    range: str = Query(default="all"),
+    providers: Optional[str] = Query(default=None),
+    refresh: bool = Query(default=False),
+):
+    """Return historical usage % time-series per provider/tier pool for the XY graph.
+
+    Only percentage-metered pools are included; unmetered providers and dollar/credit
+    balances are excluded.
+    """
+    if refresh:
+        await collect_all_usage_pools()
+    elif not plugin_manager.usage_history:
+        # Seed any stored rate-limit header snapshots at their captured time.
+        for pid in {acc.provider_id for acc in plugin_manager.get_accounts()}:
+            plugin_manager.record_stored_provider_usage(pid)
+
+    range_key = range.strip().lower()
+    if range_key not in _USAGE_HISTORY_RANGES:
+        range_key = "all"
+    window_sec = _USAGE_HISTORY_RANGES[range_key]
+    since = (time.time() - window_sec) if window_sec is not None else None
+
+    provider_filter: Optional[set[str]] = None
+    if providers:
+        selected = {item.strip() for item in providers.split(",") if item.strip()}
+        if selected:
+            provider_filter = selected
+
+    payload = plugin_manager.get_usage_history(since=since, provider_ids=provider_filter)
+    # Always return the full list of metered providers with history so filter pills stay selectable.
+    all_providers_payload = plugin_manager.get_usage_history(since=since, provider_ids=None)
+    return {
+        "range": range_key,
+        "series": payload["series"],
+        "providers": all_providers_payload["providers"],
+    }
 
 
 # =========================================================================

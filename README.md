@@ -89,14 +89,12 @@ The only components hard-coded into the router are the **monochrome web dashboar
     account count, cooldown/no-data badges, and an expandable per-account roster.
   - Clean limit progress bars with an option to hide specific limits that do not
     apply to a pool.
-  - **Graph View** renders a provider-filtered time series of tokens, requests,
-    cache hit rate, or latency across 1H/6H/24H/7D/all ranges, with KPI cards,
-    pooled remaining capacity bars, and a per-provider usage breakdown.
+  - **Graph View** plots an XY line graph of **remaining capacity % (Y-axis, 100% = fully available, 0% = fully used)** against **date (X-axis)** across `1H`/`6H`/`24H`/`7D`/`30D`/`All` ranges, with provider filtering and a `Pooled` / `Windows` series toggle. Usage snapshots are persisted to `data/usage_history.json` automatically during live requests, status refreshes, and periodic background polling. Providers without reported percentage limits or credit-only balances (e.g. USD credits) are excluded from the graph.
   - Providers that expose a live usage meter set `supports_usage_meter`; the dashboard then shows real limits instead of a fabricated quota bar. Rate-limit headers (`x-ratelimit-*` and `anthropic-ratelimit-*`) are normalized automatically, and providers with a dedicated usage endpoint implement `fetch_usage_quota` (for example Ollama Cloud balance and 30-day usage).
   - Metered accounts can disable **Track usage &amp; quota** individually, which stops local request counters and rate-limit cooldowns for unlimited or externally billed endpoints. Providers without a usage meter show no quota section at all.
   - OpenRouter accounts display their live available credit balance as prominent text instead of a usage bar.
   - OpenCode Go accounts display live rolling, weekly, and monthly usage from the Go usage API.
-  - **CLIProxyAPI-compatible usage hub**: T3 Code and OpenCode can read pooled account limits through `/v0/management/auth-files` and `/v0/management/api-call`. The hub URL and management key are shown on the **Overview** tab. OpenCode Go accounts are included with the `opencode` provider kind.
+  - **CLIProxyAPI-compatible usage hub**: T3 Code and OpenCode can read pooled account limits through `/v0/management/auth-files`, `/v0/management/auth-files/models`, and `/v0/management/api-call`. Every provider account is listed (with `tier`, `tier_label`, and `pool_id`), and `/v0/management/usage` returns the same provider/tier-grouped windows as the Status tab: combined remaining capacity, pooled credits, and the per-account roster. The hub URL and management key are shown on the **Overview** tab. OpenCode Go accounts are included with the `opencode` provider kind.
   - **Persistent Request Audit Logs**: All requests, latency metrics, token estimations, and errors are saved to disk (`data/request_logs.json`) and preserved across server restarts.
 - **Interactive Chat Playground**:
   - Balanced 1:1 split between model parameters and the chat thread.
@@ -388,6 +386,19 @@ curl -N -X POST http://localhost:8000/v1/chat/completions \
       {"role": "user", "content": "Explain quantum computing briefly."}
     ],
     "stream": true
+  }'
+```
+
+#### OpenAI Responses API (`/v1/responses`)
+```bash
+curl -X POST http://localhost:8000/v1/responses \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer sk-proxy-your-key" \
+  -d '{
+    "model": "cx/gpt-6-luna",
+    "instructions": "Be concise.",
+    "input": "Explain quantum computing briefly.",
+    "reasoning": {"effort": "medium"}
   }'
 ```
 
