@@ -4206,7 +4206,8 @@ curl -X POST ${baseUrl}/chat/completions \\
     }
     const spanX = Math.max(1, maxX - minX);
 
-    const width = 880;
+    const stageInnerW = container.clientWidth > 80 ? container.clientWidth - 40 : 880;
+    const width = Math.max(520, Math.round(stageInnerW));
     const height = 310;
     const padLeft = 58;
     const padRight = 22;
@@ -4367,10 +4368,11 @@ curl -X POST ${baseUrl}/chat/completions \\
       stroke: "rgba(255,255,255,0.35)",
       "stroke-width": 1,
       "stroke-dasharray": "3 3",
+      "pointer-events": "none",
       visibility: "hidden",
     });
 
-    const hoverDotsLayer = add("g", {});
+    const hoverDotsLayer = add("g", { "pointer-events": "none" });
     const tooltip = document.createElement("div");
     tooltip.className = "graph-tooltip";
     tooltip.hidden = true;
@@ -4383,6 +4385,27 @@ curl -X POST ${baseUrl}/chat/completions \\
       fill: "transparent",
     });
     hitRect.style.cursor = "crosshair";
+
+    const clientToSvgX = (clientX, clientY) => {
+      const ctm = typeof svg.getScreenCTM === "function" ? svg.getScreenCTM() : null;
+      if (ctm && ctm.a) {
+        if (typeof svg.createSVGPoint === "function") {
+          try {
+            const pt = svg.createSVGPoint();
+            pt.x = clientX;
+            pt.y = clientY;
+            return pt.matrixTransform(ctm.inverse()).x;
+          } catch (_err) {
+            // Fall through to linear CTM / preserveAspectRatio calculation.
+          }
+        }
+        return (clientX - ctm.e) / ctm.a;
+      }
+      const svgRect = svg.getBoundingClientRect();
+      const scale = Math.max(1e-6, Math.min(svgRect.width / width, svgRect.height / height));
+      const offsetX = (svgRect.width - width * scale) / 2;
+      return (clientX - svgRect.left - offsetX) / scale;
+    };
 
     const findNearestPoint = (pts, targetMs) => {
       let best = pts[0];
@@ -4398,9 +4421,8 @@ curl -X POST ${baseUrl}/chat/completions \\
     };
 
     hitRect.addEventListener("mousemove", (event) => {
-      const svgRect = svg.getBoundingClientRect();
       const stageRect = container.getBoundingClientRect();
-      const relX = ((event.clientX - svgRect.left) / Math.max(1, svgRect.width)) * width;
+      const relX = clientToSvgX(event.clientX, event.clientY);
       const clampedX = Math.min(width - padRight, Math.max(padLeft, relX));
       const targetMs = minX + ((clampedX - padLeft) / plotW) * spanX;
 

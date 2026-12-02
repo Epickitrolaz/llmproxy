@@ -389,6 +389,19 @@ curl -N -X POST http://localhost:8000/v1/chat/completions \
   }'
 ```
 
+#### OpenAI Responses API (`/v1/responses`)
+```bash
+curl -X POST http://localhost:8000/v1/responses \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer sk-proxy-your-key" \
+  -d '{
+    "model": "cx/gpt-6-luna",
+    "instructions": "Be concise.",
+    "input": "Explain quantum computing briefly.",
+    "reasoning": {"effort": "medium"}
+  }'
+```
+
 ### Using Official OpenAI Python SDK
 
 ```python

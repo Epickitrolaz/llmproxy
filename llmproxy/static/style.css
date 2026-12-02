@@ -2400,7 +2400,8 @@ input:checked + .slider:before {
 
 .graph-svg {
   width: 100%;
-  height: 310px;
+  height: auto;
+  max-height: 310px;
   display: block;
   overflow: visible;
 }

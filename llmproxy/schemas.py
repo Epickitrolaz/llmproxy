@@ -47,6 +47,37 @@ class ChatCompletionRequest(BaseModel):
     stream_options: Optional[Dict[str, Any]] = None
 
 
+class ResponsesRequest(BaseModel):
+    """OpenAI Responses API (/v1/responses) request payload."""
+
+    model_config = ConfigDict(extra="allow")
+
+    model: str
+    input: Optional[Union[str, List[Any]]] = ""
+    instructions: Optional[str] = None
+    stream: Optional[bool] = False
+    temperature: Optional[float] = 1.0
+    top_p: Optional[float] = 1.0
+    max_output_tokens: Optional[int] = None
+    max_tokens: Optional[int] = None
+    tools: Optional[List[Dict[str, Any]]] = None
+    tool_choice: Optional[Union[str, Dict[str, Any]]] = None
+    parallel_tool_calls: Optional[bool] = None
+    reasoning: Optional[Dict[str, Any]] = None
+    reasoning_effort: Optional[str] = None
+    text: Optional[Dict[str, Any]] = None
+    prompt_cache_key: Optional[str] = None
+    prompt_cache_retention: Optional[str] = None
+    user: Optional[str] = None
+    metadata: Optional[Dict[str, Any]] = None
+    store: Optional[bool] = None
+    previous_response_id: Optional[str] = None
+    truncation: Optional[str] = None
+    include: Optional[List[str]] = None
+    stop: Optional[Union[str, List[str]]] = None
+    extra_body: Optional[Dict[str, Any]] = None
+
+
 class ChatChoice(BaseModel):
     model_config = ConfigDict(extra="allow")
 

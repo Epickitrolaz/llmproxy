@@ -23,6 +23,13 @@ from llmproxy.core.multimodal import (
     messages_have_images,
     normalize_message_content,
 )
+from llmproxy.api.responses import (
+    get_stored_response,
+    responses_request_to_chat_request,
+    chat_response_to_responses_object,
+    store_response,
+    stream_chat_chunks_to_responses_sse,
+)
 from llmproxy.schemas import (
     Account,
     ChatChoice,
@@ -35,6 +42,7 @@ from llmproxy.schemas import (
     ModelCard,
     ModelListResponse,
     RequestLogEntry,
+    ResponsesRequest,
 )
 
 router = APIRouter(prefix="/v1")
@@ -280,21 +288,8 @@ def _extract_api_key(req: Request) -> Optional[str]:
     return None
 
 
-@router.post("/chat/completions")
-async def chat_completions(request: ChatCompletionRequest, http_request: Request):
-    start_time = time.time()
-    # Accept image parts in any common client spelling and hand every plugin
-    # the same canonical OpenAI ``image_url`` representation.
-    for message in request.messages:
-        normalize_message_content(message)
-    prompt_tokens = _calc_prompt_tokens(request.messages, tools=request.tools)
-    # Audit logs report the model that actually served the request. For custom
-    # load-balancing rules this is updated to the selected downstream model,
-    # not the virtual rule ID the client sent.
-    log_model = request.model
-
-    # 0. Local API Key Authentication & Verification
-    matched_api_key = None
+def _authenticate_local_api_key(http_request: Request) -> Optional[Any]:
+    """Validate optional local API key and return the matched APIKey or None."""
     all_keys = plugin_manager.get_api_keys()
     permanent_active_keys = [k for k in all_keys if k.enabled and k.is_valid() and not k.is_temporary]
     token = _extract_api_key(http_request)
@@ -313,20 +308,20 @@ async def chat_completions(request: ChatCompletionRequest, http_request: Request
                         }
                     },
                 )
-        else:
-            if not matched.is_valid():
-                raise HTTPException(
-                    status_code=401,
-                    detail={
-                        "error": {
-                            "message": "API key has expired or reached its maximum request limit.",
-                            "type": "invalid_request_error",
-                            "code": "api_key_expired",
-                        }
-                    },
-                )
-            matched_api_key = matched
-    elif permanent_active_keys:
+            return None
+        if not matched.is_valid():
+            raise HTTPException(
+                status_code=401,
+                detail={
+                    "error": {
+                        "message": "API key has expired or reached its maximum request limit.",
+                        "type": "invalid_request_error",
+                        "code": "api_key_expired",
+                    }
+                },
+            )
+        return matched
+    if permanent_active_keys:
         raise HTTPException(
             status_code=401,
             detail={
@@ -337,6 +332,473 @@ async def chat_completions(request: ChatCompletionRequest, http_request: Request
                 }
             },
         )
+    return None
+
+
+def _sse_headers() -> dict[str, str]:
+    return {
+        "Cache-Control": "no-cache",
+        "Connection": "keep-alive",
+        "X-Accel-Buffering": "no",
+    }
+
+
+def _resolve_execution_target(
+    request: ChatCompletionRequest,
+    start_time: float,
+    prompt_tokens: int,
+    matched_api_key: Optional[Any],
+) -> Tuple[ChatCompletionRequest, Any, Any, dict, str, List[Account]]:
+    """Resolve model, apply rule reasoning overrides, validate config, and select account candidates."""
+    log_model = request.model
+    resolved = plugin_manager.resolve_model(
+        request.model,
+        require_vision=messages_have_images(request.messages),
+        reasoning_effort=_request_reasoning_effort(request),
+    )
+    if resolved is None:
+        latency_ms = round((time.time() - start_time) * 1000, 2)
+        plugin_manager.add_log(
+            RequestLogEntry(
+                id=f"req-{uuid.uuid4().hex[:12]}",
+                model=log_model,
+                plugin_id=None,
+                api_key_id=matched_api_key.id if matched_api_key else None,
+                status="error",
+                status_code=404,
+                latency_ms=latency_ms,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=0,
+                error_message=f"Model '{request.model}' not found",
+            )
+        )
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "error": {
+                    "message": f"Model '{request.model}' not found",
+                    "type": "invalid_request_error",
+                    "code": "model_not_found",
+                }
+            },
+        )
+
+    model_config, plugin, variables = resolved
+    variables = dict(variables)
+    rule_reasoning = variables.pop(RULE_REASONING_OVERRIDE_KEY, None)
+    if rule_reasoning:
+        updates: dict[str, Any] = {
+            "model": split_reasoning_suffix(request.model)[0],
+        }
+        if rule_reasoning == DEFAULT_REASONING_LEVEL:
+            updates["reasoning_effort"] = None
+            extra = request.extra_body if isinstance(request.extra_body, dict) else {}
+            if extra:
+                updates["extra_body"] = {
+                    key: value
+                    for key, value in extra.items()
+                    if key not in ("reasoning_effort", "reasoning")
+                }
+        else:
+            updates["reasoning_effort"] = rule_reasoning
+        request = request.model_copy(update=updates)
+
+    log_model = model_config.id
+
+    var_errors = plugin.validate_variables(variables)
+    if var_errors:
+        latency_ms = round((time.time() - start_time) * 1000, 2)
+        err_msg = "; ".join(var_errors)
+        plugin_manager.add_log(
+            RequestLogEntry(
+                id=f"req-{uuid.uuid4().hex[:12]}",
+                model=log_model,
+                plugin_id=plugin.metadata.id,
+                status="error",
+                status_code=400,
+                latency_ms=latency_ms,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=0,
+                error_message=err_msg,
+            )
+        )
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": {
+                    "message": f"Plugin configuration invalid: {err_msg}",
+                    "type": "invalid_request_error",
+                    "code": "invalid_plugin_config",
+                }
+            },
+        )
+
+    strategy = str(variables.get("load_balancing_strategy", "round_robin"))
+    accounts = plugin_manager.get_accounts(plugin.metadata.id)
+    default_account = Account(
+        id=f"default-{plugin.metadata.id}",
+        provider_id=plugin.metadata.id,
+        name="Default Account",
+        api_key=str(variables.get("api_key", "")),
+        base_url=variables.get("base_url"),
+    )
+
+    if accounts:
+        candidates = plugin_manager.get_account_candidates(
+            plugin.metadata.id, strategy=strategy
+        )
+        if not candidates:
+            cooling_down = [
+                a for a in accounts
+                if a.rate_limited_until and a.rate_limited_until > time.time()
+            ]
+            if cooling_down:
+                min_wait = max(1, int(min(a.rate_limited_until - time.time() for a in cooling_down)))
+                latency_ms = round((time.time() - start_time) * 1000, 2)
+                plugin_manager.add_log(
+                    RequestLogEntry(
+                        id=f"req-{uuid.uuid4().hex[:12]}",
+                        model=log_model,
+                        plugin_id=plugin.metadata.id,
+                        api_key_id=matched_api_key.id if matched_api_key else None,
+                        status="error",
+                        status_code=429,
+                        latency_ms=latency_ms,
+                        prompt_tokens=prompt_tokens,
+                        completion_tokens=0,
+                        error_message=f"All accounts for provider '{plugin.metadata.id}' are in cooldown.",
+                    )
+                )
+                raise HTTPException(
+                    status_code=429,
+                    detail={
+                        "error": {
+                            "message": f"All accounts for provider '{plugin.metadata.id}' are in cooldown. Retry in {min_wait}s.",
+                            "type": "rate_limit_error",
+                            "code": "accounts_rate_limited",
+                        }
+                    },
+                    headers={"Retry-After": str(min_wait)},
+                )
+
+            latency_ms = round((time.time() - start_time) * 1000, 2)
+            plugin_manager.add_log(
+                RequestLogEntry(
+                    id=f"req-{uuid.uuid4().hex[:12]}",
+                    model=log_model,
+                    plugin_id=plugin.metadata.id,
+                    api_key_id=matched_api_key.id if matched_api_key else None,
+                    status="error",
+                    status_code=503,
+                    latency_ms=latency_ms,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=0,
+                    error_message=f"No active accounts available for provider '{plugin.metadata.id}'",
+                )
+            )
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "error": {
+                        "message": f"No active accounts available for provider '{plugin.metadata.id}'",
+                        "type": "service_unavailable_error",
+                        "code": "no_active_accounts",
+                    }
+                },
+            )
+    else:
+        candidates = [default_account]
+
+    return request, model_config, plugin, variables, log_model, candidates
+
+
+async def _open_primed_stream(
+    plugin: Any,
+    request: ChatCompletionRequest,
+    model_config: Any,
+    variables: dict,
+    candidates: List[Account],
+    cooldown_sec: float,
+    switch_wait: float,
+    start_time: float,
+    log_model: str,
+    prompt_tokens: int,
+    matched_api_key: Optional[Any],
+) -> Tuple[Any, List[Any], Account, Optional[Any]]:
+    """Prime candidate streams until one emits output, failing over across accounts."""
+    excluded_proxies: Set[str] = set()
+    last_exception: Optional[Exception] = None
+    last_rate_limit = False
+
+    for idx, candidate in enumerate(candidates):
+        attempt_vars, attempt_proxy = _prepare_attempt_variables(
+            variables, candidate, plugin.metadata.id, excluded_proxies
+        )
+        iterator = None
+        try:
+            result = await _invoke_plugin_completion(
+                plugin, request, model_config, attempt_vars, candidate
+            )
+            iterator, buffered = await _prime_stream(result)
+            return iterator, buffered, candidate, attempt_proxy
+        except Exception as e:
+            last_exception = e
+            last_rate_limit = _record_attempt_failure(
+                candidate, attempt_proxy, e, cooldown_sec
+            )
+            if attempt_proxy:
+                excluded_proxies.add(attempt_proxy.id)
+            if iterator is not None:
+                await _close_stream(iterator)
+            if switch_wait > 0 and not last_rate_limit and idx < len(candidates) - 1:
+                await asyncio.sleep(switch_wait)
+
+    latency_ms = round((time.time() - start_time) * 1000, 2)
+    status_code = 429 if last_rate_limit else 500
+    plugin_manager.add_log(
+        RequestLogEntry(
+            id=f"req-{uuid.uuid4().hex[:12]}",
+            model=log_model,
+            plugin_id=plugin.metadata.id,
+            api_key_id=matched_api_key.id if matched_api_key else None,
+            status="error",
+            status_code=status_code,
+            latency_ms=latency_ms,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=0,
+            error_message=str(last_exception),
+        )
+    )
+    if last_rate_limit:
+        raise _usage_limit_error(plugin.metadata.id)
+    raise HTTPException(
+        status_code=500,
+        detail={
+            "error": {
+                "message": f"Plugin execution error: {last_exception}",
+                "type": "server_error",
+                "code": "plugin_execution_failed",
+            }
+        },
+    )
+
+
+def _record_success(
+    *,
+    log_id: str,
+    log_model: str,
+    plugin: Optional[Any],
+    matched_api_key: Optional[Any],
+    account: Optional[Account],
+    proxy: Optional[Any],
+    latency_ms: float,
+    prompt_tokens: int,
+    completion_tokens: int,
+    cache_read_tokens: int,
+    cache_creation_tokens: int,
+) -> None:
+    plugin_id = plugin.metadata.id if plugin is not None else None
+    if account and not account.id.startswith("default-"):
+        plugin_manager.mark_account_result(account.id, success=True)
+        if (
+            plugin is not None
+            and getattr(plugin.metadata, "supports_usage_meter", False)
+            and isinstance(account.extra_config, dict)
+            and account.extra_config.get("usage_limits")
+        ):
+            plugin_manager.record_stored_provider_usage(plugin.metadata.id)
+    if proxy:
+        plugin_manager.mark_proxy_result(proxy.id, success=True)
+    if matched_api_key:
+        plugin_manager.record_api_key_usage(
+            matched_api_key.id,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+        )
+    plugin_manager.add_log(
+        RequestLogEntry(
+            id=log_id,
+            model=log_model,
+            plugin_id=plugin_id,
+            api_key_id=matched_api_key.id if matched_api_key else None,
+            status="success",
+            status_code=200,
+            latency_ms=latency_ms,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            cache_read_input_tokens=cache_read_tokens,
+            cache_creation_input_tokens=cache_creation_tokens,
+        )
+    )
+
+
+def _record_stream_error(
+    *,
+    log_id: str,
+    log_model: str,
+    plugin_id: Optional[str],
+    matched_api_key: Optional[Any],
+    account: Optional[Account],
+    proxy: Optional[Any],
+    cooldown_sec: float,
+    latency_ms: float,
+    prompt_tokens: int,
+    completion_tokens: int,
+    cache_read_tokens: int,
+    cache_creation_tokens: int,
+    exc: Exception,
+) -> None:
+    is_rate_limit = _is_rate_limit_error(exc)
+    if account and not account.id.startswith("default-"):
+        plugin_manager.mark_account_result(
+            account.id,
+            success=False,
+            is_rate_limit=is_rate_limit,
+            cooldown_seconds=cooldown_sec,
+        )
+    if proxy:
+        plugin_manager.mark_proxy_result(
+            proxy.id,
+            success=False,
+            is_rate_limit=is_rate_limit,
+            cooldown_seconds=cooldown_sec,
+        )
+    plugin_manager.add_log(
+        RequestLogEntry(
+            id=log_id,
+            model=log_model,
+            plugin_id=plugin_id,
+            api_key_id=matched_api_key.id if matched_api_key else None,
+            status="error",
+            status_code=429 if is_rate_limit else 500,
+            latency_ms=latency_ms,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            cache_read_input_tokens=cache_read_tokens,
+            cache_creation_input_tokens=cache_creation_tokens,
+            error_message=str(exc),
+        )
+    )
+
+
+async def _execute_non_streaming(
+    plugin: Any,
+    request: ChatCompletionRequest,
+    model_config: Any,
+    variables: dict,
+    candidates: List[Account],
+    cooldown_sec: float,
+    switch_wait: float,
+    start_time: float,
+    log_model: str,
+    prompt_tokens: int,
+    matched_api_key: Optional[Any],
+) -> Tuple[Any, int]:
+    """Execute a non-streaming completion across account candidates and record telemetry."""
+    last_exception: Optional[Exception] = None
+    last_rate_limit = False
+    excluded_proxies: Set[str] = set()
+
+    for idx, candidate in enumerate(candidates):
+        attempt_vars, attempt_proxy = _prepare_attempt_variables(
+            variables, candidate, plugin.metadata.id, excluded_proxies
+        )
+        try:
+            response = await _invoke_plugin_completion(
+                plugin, request, model_config, attempt_vars, candidate
+            )
+            latency_ms = round((time.time() - start_time) * 1000, 2)
+
+            completion_tokens = 0
+            if isinstance(response, ChatCompletionResponse):
+                if response.usage is not None:
+                    if response.usage.prompt_tokens:
+                        prompt_tokens = response.usage.prompt_tokens
+                    completion_tokens = response.usage.completion_tokens
+                if not completion_tokens and response.choices:
+                    msg = response.choices[0].message
+                    if msg.content:
+                        completion_tokens += _estimate_tokens(msg.content)
+                    if getattr(msg, "tool_calls", None):
+                        completion_tokens += _estimate_tokens(msg.tool_calls)
+                    if response.usage is None:
+                        response.usage = CompletionUsage(
+                            prompt_tokens=prompt_tokens,
+                            completion_tokens=completion_tokens,
+                            total_tokens=prompt_tokens + completion_tokens,
+                        )
+                    else:
+                        response.usage.completion_tokens = completion_tokens
+                        response.usage.total_tokens = prompt_tokens + completion_tokens
+
+            cache_read_tokens, cache_creation_tokens = _usage_cache_tokens(
+                response.usage if isinstance(response, ChatCompletionResponse) else None
+            )
+
+            _record_success(
+                log_id=getattr(response, "id", f"req-{uuid.uuid4().hex[:12]}"),
+                log_model=log_model,
+                plugin=plugin,
+                matched_api_key=matched_api_key,
+                account=candidate,
+                proxy=attempt_proxy,
+                latency_ms=latency_ms,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                cache_read_tokens=cache_read_tokens,
+                cache_creation_tokens=cache_creation_tokens,
+            )
+            return response, prompt_tokens
+        except Exception as e:
+            last_exception = e
+            last_rate_limit = _record_attempt_failure(
+                candidate, attempt_proxy, e, cooldown_sec
+            )
+            if attempt_proxy:
+                excluded_proxies.add(attempt_proxy.id)
+            if switch_wait > 0 and not last_rate_limit and idx < len(candidates) - 1:
+                await asyncio.sleep(switch_wait)
+
+    latency_ms = round((time.time() - start_time) * 1000, 2)
+    status_code = 429 if last_rate_limit else 500
+    plugin_manager.add_log(
+        RequestLogEntry(
+            id=f"req-{uuid.uuid4().hex[:12]}",
+            model=log_model,
+            plugin_id=plugin.metadata.id,
+            api_key_id=matched_api_key.id if matched_api_key else None,
+            status="error",
+            status_code=status_code,
+            latency_ms=latency_ms,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=0,
+            error_message=str(last_exception),
+        )
+    )
+    if last_rate_limit:
+        raise _usage_limit_error(plugin.metadata.id)
+    raise HTTPException(
+        status_code=status_code,
+        detail={
+            "error": {
+                "message": f"Plugin execution error: {last_exception}",
+                "type": "server_error",
+                "code": "plugin_execution_failed",
+            }
+        },
+    )
+
+
+@router.post("/chat/completions")
+async def chat_completions(request: ChatCompletionRequest, http_request: Request):
+    start_time = time.time()
+    for message in request.messages:
+        normalize_message_content(message)
+    prompt_tokens = _calc_prompt_tokens(request.messages, tools=request.tools)
+    log_model = request.model
+
+    # 0. Local API Key Authentication & Verification
+    matched_api_key = _authenticate_local_api_key(http_request)
 
     # 1. Check for example test-model (not exposed in /models or provider settings)
     if request.model == "test-model":
@@ -428,11 +890,7 @@ async def chat_completions(request: ChatCompletionRequest, http_request: Request
             return StreamingResponse(
                 test_model_sse_stream(),
                 media_type="text/event-stream",
-                headers={
-                    "Cache-Control": "no-cache",
-                    "Connection": "keep-alive",
-                    "X-Accel-Buffering": "no",
-                },
+                headers=_sse_headers(),
             )
 
         return ChatCompletionResponse(
@@ -453,245 +911,29 @@ async def chat_completions(request: ChatCompletionRequest, http_request: Request
             ),
         )
 
-    # 1. Resolve model to plugin, model config, and variables. Vision requests
-    # prefer image-capable targets when the model is a load-balancing rule.
-    resolved = plugin_manager.resolve_model(
-        request.model,
-        require_vision=messages_have_images(request.messages),
-        reasoning_effort=_request_reasoning_effort(request),
+    # 2. Resolve model, variables, and account candidates
+    request, model_config, plugin, variables, log_model, candidates = _resolve_execution_target(
+        request, start_time, prompt_tokens, matched_api_key
     )
-    if resolved is None:
-        latency_ms = round((time.time() - start_time) * 1000, 2)
-        plugin_manager.add_log(
-            RequestLogEntry(
-                id=f"req-{uuid.uuid4().hex[:12]}",
-                model=log_model,
-                plugin_id=None,
-                api_key_id=matched_api_key.id if matched_api_key else None,
-                status="error",
-                status_code=404,
-                latency_ms=latency_ms,
-                prompt_tokens=prompt_tokens,
-                completion_tokens=0,
-                error_message=f"Model '{request.model}' not found",
-            )
-        )
-        raise HTTPException(
-            status_code=404,
-            detail={
-                "error": {
-                    "message": f"Model '{request.model}' not found",
-                    "type": "invalid_request_error",
-                    "code": "model_not_found",
-                }
-            },
-        )
-
-    model_config, plugin, variables = resolved
-    # A client-reasoning rule may remap the requested level for the selected
-    # target (for example high -> max). Apply it to the request so plugins that
-    # prefer request.reasoning_effort over their configured variable see it too.
-    variables = dict(variables)
-    rule_reasoning = variables.pop(RULE_REASONING_OVERRIDE_KEY, None)
-    if rule_reasoning:
-        updates: dict[str, Any] = {
-            "model": split_reasoning_suffix(request.model)[0],
-        }
-        if rule_reasoning == DEFAULT_REASONING_LEVEL:
-            # This target has no reasoning support. Accept the client's level
-            # for rule resolution but do not forward it upstream.
-            updates["reasoning_effort"] = None
-            extra = request.extra_body if isinstance(request.extra_body, dict) else {}
-            if extra:
-                updates["extra_body"] = {
-                    key: value
-                    for key, value in extra.items()
-                    if key not in ("reasoning_effort", "reasoning")
-                }
-        else:
-            updates["reasoning_effort"] = rule_reasoning
-        request = request.model_copy(update=updates)
-    # A custom load-balancing rule is only a virtual entry point. Logs and the
-    # dashboard should attribute the request to the model that actually served
-    # it, together with that model's provider.
-    log_model = model_config.id
-
-    # 2. Validate variables for the plugin
-    var_errors = plugin.validate_variables(variables)
-    if var_errors:
-        latency_ms = round((time.time() - start_time) * 1000, 2)
-        err_msg = "; ".join(var_errors)
-        plugin_manager.add_log(
-            RequestLogEntry(
-                id=f"req-{uuid.uuid4().hex[:12]}",
-                model=log_model,
-                plugin_id=plugin.metadata.id,
-                status="error",
-                status_code=400,
-                latency_ms=latency_ms,
-                prompt_tokens=prompt_tokens,
-                completion_tokens=0,
-                error_message=err_msg,
-            )
-        )
-        raise HTTPException(
-            status_code=400,
-            detail={
-                "error": {
-                    "message": f"Plugin configuration invalid: {err_msg}",
-                    "type": "invalid_request_error",
-                    "code": "invalid_plugin_config",
-                }
-            },
-        )
-
-    # 3. Build the ordered account candidates for this request.
-    strategy = str(variables.get("load_balancing_strategy", "round_robin"))
-    accounts = plugin_manager.get_accounts(plugin.metadata.id)
-    default_account = Account(
-        id=f"default-{plugin.metadata.id}",
-        provider_id=plugin.metadata.id,
-        name="Default Account",
-        api_key=str(variables.get("api_key", "")),
-        base_url=variables.get("base_url"),
-    )
-
-    if accounts:
-        candidates = plugin_manager.get_account_candidates(
-            plugin.metadata.id, strategy=strategy
-        )
-        if not candidates:
-            cooling_down = [
-                a for a in accounts
-                if a.rate_limited_until and a.rate_limited_until > time.time()
-            ]
-            if cooling_down:
-                min_wait = max(1, int(min(a.rate_limited_until - time.time() for a in cooling_down)))
-                latency_ms = round((time.time() - start_time) * 1000, 2)
-                plugin_manager.add_log(
-                    RequestLogEntry(
-                        id=f"req-{uuid.uuid4().hex[:12]}",
-                        model=log_model,
-                        plugin_id=plugin.metadata.id,
-                        api_key_id=matched_api_key.id if matched_api_key else None,
-                        status="error",
-                        status_code=429,
-                        latency_ms=latency_ms,
-                        prompt_tokens=prompt_tokens,
-                        completion_tokens=0,
-                        error_message=f"All accounts for provider '{plugin.metadata.id}' are in cooldown.",
-                    )
-                )
-                raise HTTPException(
-                    status_code=429,
-                    detail={
-                        "error": {
-                            "message": f"All accounts for provider '{plugin.metadata.id}' are in cooldown. Retry in {min_wait}s.",
-                            "type": "rate_limit_error",
-                            "code": "accounts_rate_limited",
-                        }
-                    },
-                    headers={"Retry-After": str(min_wait)},
-                )
-
-            latency_ms = round((time.time() - start_time) * 1000, 2)
-            plugin_manager.add_log(
-                RequestLogEntry(
-                    id=f"req-{uuid.uuid4().hex[:12]}",
-                    model=log_model,
-                    plugin_id=plugin.metadata.id,
-                    api_key_id=matched_api_key.id if matched_api_key else None,
-                    status="error",
-                    status_code=503,
-                    latency_ms=latency_ms,
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=0,
-                    error_message=f"No active accounts available for provider '{plugin.metadata.id}'",
-                )
-            )
-            raise HTTPException(
-                status_code=503,
-                detail={
-                    "error": {
-                        "message": f"No active accounts available for provider '{plugin.metadata.id}'",
-                        "type": "service_unavailable_error",
-                        "code": "no_active_accounts",
-                    }
-                },
-            )
-    else:
-        # Fallback account when no dedicated accounts have been configured yet
-        candidates = [default_account]
-
     cooldown_sec = _safe_float(variables.get("account_switch_cooldown"), 10.0)
     switch_wait = _safe_float(variables.get("account_switch_wait"), 0.0)
 
-    # 4. Handle Streaming vs Non-Streaming
+    # 3. Handle Streaming vs Non-Streaming
     if request.stream:
         include_usage = bool((request.stream_options or {}).get("include_usage"))
-        excluded_proxies: Set[str] = set()
-        last_exception: Optional[Exception] = None
-        last_rate_limit = False
-        stream_state: Optional[Tuple[Any, List[Any], Account, Optional[Any]]] = None
-
-        # Prime each candidate stream until it produces real output. This lets us
-        # fail over to another account when the current one is rate limited before
-        # any bytes have been sent to the client.
-        for idx, candidate in enumerate(candidates):
-            attempt_vars, attempt_proxy = _prepare_attempt_variables(
-                variables, candidate, plugin.metadata.id, excluded_proxies
-            )
-            iterator = None
-            try:
-                result = await _invoke_plugin_completion(
-                    plugin, request, model_config, attempt_vars, candidate
-                )
-                iterator, buffered = await _prime_stream(result)
-                stream_state = (iterator, buffered, candidate, attempt_proxy)
-                break
-            except Exception as e:
-                last_exception = e
-                last_rate_limit = _record_attempt_failure(
-                    candidate, attempt_proxy, e, cooldown_sec
-                )
-                if attempt_proxy:
-                    excluded_proxies.add(attempt_proxy.id)
-                if iterator is not None:
-                    await _close_stream(iterator)
-                if switch_wait > 0 and not last_rate_limit and idx < len(candidates) - 1:
-                    await asyncio.sleep(switch_wait)
-
-        if stream_state is None:
-            latency_ms = round((time.time() - start_time) * 1000, 2)
-            status_code = 429 if last_rate_limit else 500
-            plugin_manager.add_log(
-                RequestLogEntry(
-                    id=f"req-{uuid.uuid4().hex[:12]}",
-                    model=log_model,
-                    plugin_id=plugin.metadata.id,
-                    api_key_id=matched_api_key.id if matched_api_key else None,
-                    status="error",
-                    status_code=status_code,
-                    latency_ms=latency_ms,
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=0,
-                    error_message=str(last_exception),
-                )
-            )
-            if last_rate_limit:
-                raise _usage_limit_error(plugin.metadata.id)
-            raise HTTPException(
-                status_code=500,
-                detail={
-                    "error": {
-                        "message": f"Plugin execution error: {last_exception}",
-                        "type": "server_error",
-                        "code": "plugin_execution_failed",
-                    }
-                },
-            )
-
-        iterator, buffered, current_account, current_proxy = stream_state
+        iterator, buffered, current_account, current_proxy = await _open_primed_stream(
+            plugin,
+            request,
+            model_config,
+            variables,
+            candidates,
+            cooldown_sec,
+            switch_wait,
+            start_time,
+            log_model,
+            prompt_tokens,
+            matched_api_key,
+        )
         log_id = f"chatcmpl-stream-{uuid.uuid4().hex[:12]}"
 
         async def sse_event_stream() -> AsyncIterator[str]:
@@ -713,10 +955,6 @@ async def chat_completions(request: ChatCompletionRequest, http_request: Request
                             prompt_tokens = chunk.usage.prompt_tokens
                         if chunk.usage.completion_tokens:
                             completion_tokens = chunk.usage.completion_tokens
-                        # Cache counters can arrive in an earlier chunk (for
-                        # example Anthropic's ``message_start``) and be absent
-                        # from the terminal usage chunk. Keep the largest value
-                        # seen so the request log never drops cached tokens.
                         chunk_cache_read, chunk_cache_created = _usage_cache_tokens(
                             chunk.usage
                         )
@@ -731,10 +969,6 @@ async def chat_completions(request: ChatCompletionRequest, http_request: Request
                             if choice.delta.get("tool_calls"):
                                 completion_tokens += _estimate_tokens(choice.delta["tool_calls"])
                     if chunk.usage is not None:
-                        # Usage is recorded for logs above. Providers may send
-                        # it on every chunk (Anthropic) or only on a terminal
-                        # chunk (OpenAI); clients only get the synthesized
-                        # terminal usage chunk when they requested it.
                         chunk = chunk.model_copy(update={"usage": None})
                     return f"data: {chunk.model_dump_json()}\n\n"
                 if isinstance(chunk, str):
@@ -769,70 +1003,35 @@ async def chat_completions(request: ChatCompletionRequest, http_request: Request
                 yield "data: [DONE]\n\n"
 
                 latency_ms = round((time.time() - start_time) * 1000, 2)
-                if current_account and not current_account.id.startswith("default-"):
-                    plugin_manager.mark_account_result(current_account.id, success=True)
-                    if getattr(plugin.metadata, "supports_usage_meter", False) and (
-                        isinstance(current_account.extra_config, dict)
-                        and current_account.extra_config.get("usage_limits")
-                    ):
-                        plugin_manager.record_stored_provider_usage(plugin.metadata.id)
-                if current_proxy:
-                    plugin_manager.mark_proxy_result(current_proxy.id, success=True)
-                if matched_api_key:
-                    plugin_manager.record_api_key_usage(
-                        matched_api_key.id,
-                        prompt_tokens=prompt_tokens,
-                        completion_tokens=completion_tokens,
-                    )
-
-                plugin_manager.add_log(
-                    RequestLogEntry(
-                        id=log_id,
-                        model=log_model,
-                        plugin_id=plugin.metadata.id,
-                        api_key_id=matched_api_key.id if matched_api_key else None,
-                        status="success",
-                        status_code=200,
-                        latency_ms=latency_ms,
-                        prompt_tokens=prompt_tokens,
-                        completion_tokens=completion_tokens,
-                        cache_read_input_tokens=cache_read_tokens,
-                        cache_creation_input_tokens=cache_creation_tokens,
-                    )
+                _record_success(
+                    log_id=log_id,
+                    log_model=log_model,
+                    plugin=plugin,
+                    matched_api_key=matched_api_key,
+                    account=current_account,
+                    proxy=current_proxy,
+                    latency_ms=latency_ms,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    cache_read_tokens=cache_read_tokens,
+                    cache_creation_tokens=cache_creation_tokens,
                 )
             except Exception as e:
                 latency_ms = round((time.time() - start_time) * 1000, 2)
-                is_rate_limit = _is_rate_limit_error(e)
-                if current_account and not current_account.id.startswith("default-"):
-                    plugin_manager.mark_account_result(
-                        current_account.id,
-                        success=False,
-                        is_rate_limit=is_rate_limit,
-                        cooldown_seconds=cooldown_sec,
-                    )
-                if current_proxy:
-                    plugin_manager.mark_proxy_result(
-                        current_proxy.id,
-                        success=False,
-                        is_rate_limit=is_rate_limit,
-                        cooldown_seconds=cooldown_sec,
-                    )
-
-                plugin_manager.add_log(
-                    RequestLogEntry(
-                        id=log_id,
-                        model=log_model,
-                        plugin_id=plugin.metadata.id,
-                        api_key_id=matched_api_key.id if matched_api_key else None,
-                        status="error",
-                        status_code=429 if is_rate_limit else 500,
-                        latency_ms=latency_ms,
-                        prompt_tokens=prompt_tokens,
-                        completion_tokens=completion_tokens,
-                        cache_read_input_tokens=cache_read_tokens,
-                        cache_creation_input_tokens=cache_creation_tokens,
-                        error_message=str(e),
-                    )
+                _record_stream_error(
+                    log_id=log_id,
+                    log_model=log_model,
+                    plugin_id=plugin.metadata.id,
+                    matched_api_key=matched_api_key,
+                    account=current_account,
+                    proxy=current_proxy,
+                    cooldown_sec=cooldown_sec,
+                    latency_ms=latency_ms,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    cache_read_tokens=cache_read_tokens,
+                    cache_creation_tokens=cache_creation_tokens,
+                    exc=e,
                 )
                 err_payload = json.dumps({"error": {"message": str(e), "type": "server_error"}})
                 yield f"data: {err_payload}\n\n"
@@ -843,127 +1042,284 @@ async def chat_completions(request: ChatCompletionRequest, http_request: Request
         return StreamingResponse(
             sse_event_stream(),
             media_type="text/event-stream",
-            headers={
-                "Cache-Control": "no-cache",
-                "Connection": "keep-alive",
-                "X-Accel-Buffering": "no",
-            },
+            headers=_sse_headers(),
         )
 
-    # Non-streaming: try every available account before returning a limit error.
-    last_exception: Optional[Exception] = None
-    last_rate_limit = False
-    excluded_proxies: Set[str] = set()
+    response, _ = await _execute_non_streaming(
+        plugin,
+        request,
+        model_config,
+        variables,
+        candidates,
+        cooldown_sec,
+        switch_wait,
+        start_time,
+        log_model,
+        prompt_tokens,
+        matched_api_key,
+    )
+    return response
 
-    for idx, candidate in enumerate(candidates):
-        attempt_vars, attempt_proxy = _prepare_attempt_variables(
-            variables, candidate, plugin.metadata.id, excluded_proxies
+
+@router.post("/responses")
+async def create_response(request: ResponsesRequest, http_request: Request):
+    """OpenAI Responses API compatible endpoint backed by all configured provider plugins."""
+    start_time = time.time()
+    matched_api_key = _authenticate_local_api_key(http_request)
+
+    chat_req = responses_request_to_chat_request(request)
+    for message in chat_req.messages:
+        normalize_message_content(message)
+    prompt_tokens = _calc_prompt_tokens(chat_req.messages, tools=chat_req.tools)
+
+    # Built-in simulation model support
+    if request.model == "test-model":
+        now_str = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
+        latency_ms = max(0.5, round((time.time() - start_time) * 1000, 2))
+        completion_tokens = 22
+        total_tokens = prompt_tokens + completion_tokens
+        reply_content = (
+            f"Simulated response from LLMProxy (test-model).\n\n---\n"
+            f"**Execution Details:**\n"
+            f"• **Time taken:** {latency_ms:.2f} ms\n"
+            f"• **Timestamp:** {now_str}\n"
+            f"• **Model:** test-model\n"
+            f"• **Tokens:** {prompt_tokens} prompt, {completion_tokens} completion ({total_tokens} total)\n"
+            f"• **Account status:** No account configured (Simulation Mode)"
         )
-        try:
-            response = await _invoke_plugin_completion(
-                plugin, request, model_config, attempt_vars, candidate
-            )
-            latency_ms = round((time.time() - start_time) * 1000, 2)
 
-            completion_tokens = 0
-            if isinstance(response, ChatCompletionResponse):
-                if response.usage is not None:
-                    if response.usage.prompt_tokens:
-                        prompt_tokens = response.usage.prompt_tokens
-                    completion_tokens = response.usage.completion_tokens
-                if not completion_tokens and response.choices:
-                    msg = response.choices[0].message
-                    if msg.content:
-                        completion_tokens += _estimate_tokens(msg.content)
-                    if getattr(msg, "tool_calls", None):
-                        completion_tokens += _estimate_tokens(msg.tool_calls)
-                    # Keep the provider's cache counters and prompt details when
-                    # only the completion side is missing from usage data.
-                    if response.usage is None:
-                        response.usage = CompletionUsage(
-                            prompt_tokens=prompt_tokens,
-                            completion_tokens=completion_tokens,
-                            total_tokens=prompt_tokens + completion_tokens,
-                        )
-                    else:
-                        response.usage.completion_tokens = completion_tokens
-                        response.usage.total_tokens = prompt_tokens + completion_tokens
-
-            cache_read_tokens, cache_creation_tokens = _usage_cache_tokens(
-                response.usage if isinstance(response, ChatCompletionResponse) else None
-            )
-
-            if candidate and not candidate.id.startswith("default-"):
-                plugin_manager.mark_account_result(candidate.id, success=True)
-                if getattr(plugin.metadata, "supports_usage_meter", False) and (
-                    isinstance(candidate.extra_config, dict)
-                    and candidate.extra_config.get("usage_limits")
-                ):
-                    plugin_manager.record_stored_provider_usage(plugin.metadata.id)
-            if attempt_proxy:
-                plugin_manager.mark_proxy_result(attempt_proxy.id, success=True)
-            if matched_api_key:
-                plugin_manager.record_api_key_usage(
-                    matched_api_key.id,
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=completion_tokens,
+        if request.stream:
+            async def test_chunks() -> AsyncIterator[ChatCompletionChunk]:
+                cid = f"chatcmpl-{uuid.uuid4().hex[:12]}"
+                created = int(time.time())
+                yield ChatCompletionChunk(
+                    id=cid,
+                    created=created,
+                    model="test-model",
+                    choices=[ChatChoiceDelta(index=0, delta={"role": "assistant", "content": ""})],
+                )
+                for piece in [
+                    "Simulated ",
+                    "response ",
+                    "from ",
+                    "LLMProxy ",
+                    "(test-model).\n\n",
+                    f"---\n**Execution Details:**\n• **Time taken:** {latency_ms:.2f} ms\n"
+                    f"• **Timestamp:** {now_str}\n• **Model:** test-model\n"
+                    f"• **Tokens:** {prompt_tokens} prompt, {completion_tokens} completion ({total_tokens} total)\n"
+                    f"• **Account status:** No account configured (Simulation Mode)",
+                ]:
+                    yield ChatCompletionChunk(
+                        id=cid,
+                        created=created,
+                        model="test-model",
+                        choices=[ChatChoiceDelta(index=0, delta={"content": piece})],
+                    )
+                yield ChatCompletionChunk(
+                    id=cid,
+                    created=created,
+                    model="test-model",
+                    choices=[ChatChoiceDelta(index=0, delta={}, finish_reason="stop")],
+                    usage=CompletionUsage(
+                        prompt_tokens=prompt_tokens,
+                        completion_tokens=completion_tokens,
+                        total_tokens=total_tokens,
+                    ),
                 )
 
-            plugin_manager.add_log(
-                RequestLogEntry(
-                    id=getattr(response, "id", f"req-{uuid.uuid4().hex[:12]}"),
-                    model=log_model,
-                    plugin_id=plugin.metadata.id,
-                    api_key_id=matched_api_key.id if matched_api_key else None,
-                    status="success",
-                    status_code=200,
+            def on_test_success(resp_id, p_tok, c_tok, cr_tok, cc_tok, final_resp):
+                _record_success(
+                    log_id=resp_id,
+                    log_model="test-model",
+                    plugin=None,
+                    matched_api_key=matched_api_key,
+                    account=None,
+                    proxy=None,
                     latency_ms=latency_ms,
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=completion_tokens,
-                    cache_read_input_tokens=cache_read_tokens,
-                    cache_creation_input_tokens=cache_creation_tokens,
+                    prompt_tokens=p_tok,
+                    completion_tokens=c_tok,
+                    cache_read_tokens=cr_tok,
+                    cache_creation_tokens=cc_tok,
                 )
-            )
-            return response
-        except Exception as e:
-            last_exception = e
-            last_rate_limit = _record_attempt_failure(
-                candidate, attempt_proxy, e, cooldown_sec
-            )
-            if attempt_proxy:
-                excluded_proxies.add(attempt_proxy.id)
-            if switch_wait > 0 and not last_rate_limit and idx < len(candidates) - 1:
-                await asyncio.sleep(switch_wait)
+                store_response(final_resp, chat_req.messages, store=request.store)
 
-    # If every candidate failed, return a usage limit error for rate limits.
-    latency_ms = round((time.time() - start_time) * 1000, 2)
-    status_code = 429 if last_rate_limit else 500
-    plugin_manager.add_log(
-        RequestLogEntry(
-            id=f"req-{uuid.uuid4().hex[:12]}",
-            model=log_model,
-            plugin_id=plugin.metadata.id,
-            api_key_id=matched_api_key.id if matched_api_key else None,
-            status="error",
-            status_code=status_code,
+            return StreamingResponse(
+                stream_chat_chunks_to_responses_sse(
+                    req=request,
+                    iterator=test_chunks().__aiter__(),
+                    buffered=[],
+                    initial_prompt_tokens=prompt_tokens,
+                    estimate_tokens_fn=_estimate_tokens,
+                    usage_cache_tokens_fn=_usage_cache_tokens,
+                    close_stream_fn=_close_stream,
+                    on_success=on_test_success,
+                    on_error=lambda *args: None,
+                ),
+                media_type="text/event-stream",
+                headers=_sse_headers(),
+            )
+
+        chat_resp = ChatCompletionResponse(
+            id=f"resp_{uuid.uuid4().hex[:16]}",
+            created=int(time.time()),
+            model="test-model",
+            choices=[
+                ChatChoice(
+                    index=0,
+                    message=ChatMessage(role="assistant", content=reply_content),
+                    finish_reason="stop",
+                )
+            ],
+            usage=CompletionUsage(
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=total_tokens,
+            ),
+        )
+        resp_obj = chat_response_to_responses_object(
+            chat_resp, request, response_id=chat_resp.id, prompt_tokens=prompt_tokens
+        )
+        _record_success(
+            log_id=resp_obj["id"],
+            log_model="test-model",
+            plugin=None,
+            matched_api_key=matched_api_key,
+            account=None,
+            proxy=None,
             latency_ms=latency_ms,
             prompt_tokens=prompt_tokens,
-            completion_tokens=0,
-            error_message=str(last_exception),
+            completion_tokens=completion_tokens,
+            cache_read_tokens=0,
+            cache_creation_tokens=0,
         )
+        store_response(resp_obj, chat_req.messages, store=request.store)
+        return resp_obj
+
+    chat_req, model_config, plugin, variables, log_model, candidates = _resolve_execution_target(
+        chat_req, start_time, prompt_tokens, matched_api_key
     )
-    if last_rate_limit:
-        raise _usage_limit_error(plugin.metadata.id)
-    raise HTTPException(
-        status_code=status_code,
-        detail={
-            "error": {
-                "message": f"Plugin execution error: {last_exception}",
-                "type": "server_error",
-                "code": "plugin_execution_failed",
-            }
-        },
+    cooldown_sec = _safe_float(variables.get("account_switch_cooldown"), 10.0)
+    switch_wait = _safe_float(variables.get("account_switch_wait"), 0.0)
+
+    if request.stream:
+        iterator, buffered, current_account, current_proxy = await _open_primed_stream(
+            plugin,
+            chat_req,
+            model_config,
+            variables,
+            candidates,
+            cooldown_sec,
+            switch_wait,
+            start_time,
+            log_model,
+            prompt_tokens,
+            matched_api_key,
+        )
+
+        def on_stream_success(
+            resp_id: str,
+            p_tok: int,
+            c_tok: int,
+            cr_tok: int,
+            cc_tok: int,
+            final_resp: dict,
+        ) -> None:
+            latency_ms = round((time.time() - start_time) * 1000, 2)
+            _record_success(
+                log_id=resp_id,
+                log_model=log_model,
+                plugin=plugin,
+                matched_api_key=matched_api_key,
+                account=current_account,
+                proxy=current_proxy,
+                latency_ms=latency_ms,
+                prompt_tokens=p_tok,
+                completion_tokens=c_tok,
+                cache_read_tokens=cr_tok,
+                cache_creation_tokens=cc_tok,
+            )
+            store_response(final_resp, chat_req.messages, store=request.store)
+
+        def on_stream_error(
+            resp_id: str,
+            exc: Exception,
+            p_tok: int,
+            c_tok: int,
+            cr_tok: int,
+            cc_tok: int,
+        ) -> None:
+            latency_ms = round((time.time() - start_time) * 1000, 2)
+            _record_stream_error(
+                log_id=resp_id,
+                log_model=log_model,
+                plugin_id=plugin.metadata.id,
+                matched_api_key=matched_api_key,
+                account=current_account,
+                proxy=current_proxy,
+                cooldown_sec=cooldown_sec,
+                latency_ms=latency_ms,
+                prompt_tokens=p_tok,
+                completion_tokens=c_tok,
+                cache_read_tokens=cr_tok,
+                cache_creation_tokens=cc_tok,
+                exc=exc,
+            )
+
+        return StreamingResponse(
+            stream_chat_chunks_to_responses_sse(
+                req=request,
+                iterator=iterator,
+                buffered=buffered,
+                initial_prompt_tokens=prompt_tokens,
+                estimate_tokens_fn=_estimate_tokens,
+                usage_cache_tokens_fn=_usage_cache_tokens,
+                close_stream_fn=_close_stream,
+                on_success=on_stream_success,
+                on_error=on_stream_error,
+            ),
+            media_type="text/event-stream",
+            headers=_sse_headers(),
+        )
+
+    chat_resp, final_prompt_tokens = await _execute_non_streaming(
+        plugin,
+        chat_req,
+        model_config,
+        variables,
+        candidates,
+        cooldown_sec,
+        switch_wait,
+        start_time,
+        log_model,
+        prompt_tokens,
+        matched_api_key,
     )
+    if isinstance(chat_resp, ChatCompletionResponse):
+        resp_obj = chat_response_to_responses_object(
+            chat_resp, request, prompt_tokens=final_prompt_tokens
+        )
+        store_response(resp_obj, chat_req.messages, store=request.store)
+        return resp_obj
+    return chat_resp
+
+
+@router.get("/responses/{response_id}")
+async def get_response(response_id: str, http_request: Request):
+    """Retrieve a previously stored /v1/responses object by ID."""
+    _authenticate_local_api_key(http_request)
+    stored = get_stored_response(response_id)
+    if stored is None:
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "error": {
+                    "message": f"Response '{response_id}' not found",
+                    "type": "invalid_request_error",
+                    "code": "response_not_found",
+                }
+            },
+        )
+    return stored
 
 
 def _provider_reasoning_levels(plugin: Any) -> List[str]:
