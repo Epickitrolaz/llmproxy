@@ -322,8 +322,14 @@ class CodexPlugin(BasePlugin):
         raw = None
         if hasattr(request, "reasoning_effort") and request.reasoning_effort:
             raw = str(request.reasoning_effort).strip().lower()
+        elif isinstance(getattr(request, "reasoning", None), dict) and request.reasoning.get("effort"):
+            raw = str(request.reasoning["effort"]).strip().lower()
         elif request.extra_body and ("reasoning_effort" in request.extra_body or "reasoning" in request.extra_body):
-            raw = str(request.extra_body.get("reasoning_effort") or request.extra_body.get("reasoning") or "").strip().lower()
+            raw_eb = request.extra_body.get("reasoning_effort")
+            if raw_eb is None:
+                eb_reasoning = request.extra_body.get("reasoning")
+                raw_eb = eb_reasoning.get("effort") if isinstance(eb_reasoning, dict) else eb_reasoning
+            raw = str(raw_eb or "").strip().lower()
 
         # Check model name suffix (e.g. gpt-6-luna:high, gpt-6-luna-high, gpt-6-luna:none)
         if not raw and request.model:
@@ -671,20 +677,16 @@ class CodexPlugin(BasePlugin):
                 from llmproxy.core.manager import plugin_manager
                 plugin_manager._save_accounts()
 
-    def _build_upstream_request(
+    def _resolve_upstream_endpoint(
         self,
-        request: ChatCompletionRequest,
         model_config: PluginModelConfig,
         account: Optional[Account],
         variables: Dict[str, Any],
-    ) -> Tuple[str, Dict[str, str], Dict[str, Any], str]:
-        """
-        Constructs upstream URL, authentic HTTP headers, and Responses payload
-        matching official Codex CLI and 9Router wire protocols.
-        """
-        # Resolve target model and strip route/reasoning suffixes
-        raw_model = request.model or model_config.upstream_model or model_config.id
-        target_model = raw_model
+        raw_model: Optional[str],
+    ) -> Tuple[str, Dict[str, str], str, Optional[str]]:
+        """Resolve upstream Codex URL, headers, target model name, and optional proxy."""
+        candidate_model = raw_model or model_config.upstream_model or model_config.id
+        target_model = candidate_model
         if target_model.startswith("cx/"):
             target_model = target_model[3:]
         for sfx in (
@@ -697,10 +699,8 @@ class CodexPlugin(BasePlugin):
                 target_model = target_model[:-len(sfx)]
                 break
 
-        parsed_effort = self._parse_reasoning_effort(request, model_config, variables)
         api_key = account.api_key if account else str(variables.get("api_key") or "")
         headers = self.build_headers(account=account, api_key=api_key)
-
         base = (
             account.base_url
             if (account and account.base_url)
@@ -712,6 +712,24 @@ class CodexPlugin(BasePlugin):
             url = f"{base}/responses"
         else:
             url = base
+        proxy = str(variables.get("proxy") or (getattr(account, "proxy_url", None) or "")).strip() or None
+        return url, headers, target_model, proxy
+
+    def _build_upstream_request(
+        self,
+        request: ChatCompletionRequest,
+        model_config: PluginModelConfig,
+        account: Optional[Account],
+        variables: Dict[str, Any],
+    ) -> Tuple[str, Dict[str, str], Dict[str, Any], str]:
+        """
+        Constructs upstream URL, authentic HTTP headers, and Responses payload
+        matching official Codex CLI and 9Router wire protocols.
+        """
+        url, headers, target_model, _ = self._resolve_upstream_endpoint(
+            model_config, account, variables, request.model
+        )
+        parsed_effort = self._parse_reasoning_effort(request, model_config, variables)
 
         payload: Dict[str, Any] = {
             "model": target_model,
@@ -733,17 +751,32 @@ class CodexPlugin(BasePlugin):
                 if isinstance(t, dict):
                     if t.get("type") == "function" and "function" in t:
                         fn = t["function"]
-                        tools_list.append({
+                        tool_entry: Dict[str, Any] = {
                             "type": "function",
                             "name": fn.get("name"),
                             "description": fn.get("description", ""),
                             "parameters": fn.get("parameters", {}),
-                        })
+                        }
+                        if "strict" in fn:
+                            tool_entry["strict"] = fn["strict"]
+                        tools_list.append(tool_entry)
                     else:
                         tools_list.append(t)
                 else:
                     tools_list.append(t)
             payload["tools"] = tools_list
+
+        if request.tool_choice is not None:
+            tc = request.tool_choice
+            if isinstance(tc, dict) and tc.get("type") == "function" and isinstance(tc.get("function"), dict):
+                fn_name = tc["function"].get("name")
+                if fn_name:
+                    payload["tool_choice"] = {"type": "function", "name": fn_name}
+            else:
+                payload["tool_choice"] = tc
+
+        if request.parallel_tool_calls is not None:
+            payload["parallel_tool_calls"] = request.parallel_tool_calls
 
         # Transform messages into Responses API input items
         input_items: List[Dict[str, Any]] = []
@@ -886,9 +919,12 @@ class CodexPlugin(BasePlugin):
                     item = event.get("item", {})
                     if item.get("type") == "function_call":
                         has_tool_calls = True
-                        call_id = item.get("call_id") or item.get("id") or f"call_{uuid.uuid4().hex[:8]}"
-                        idx = len(tool_call_indices)
+                        item_id = item.get("id")
+                        call_id = item.get("call_id") or item_id or f"call_{uuid.uuid4().hex[:8]}"
+                        idx = len({v for v in tool_call_indices.values()})
                         tool_call_indices[call_id] = idx
+                        if item_id:
+                            tool_call_indices[item_id] = idx
                         yield ChatCompletionChunk(
                             id=chunk_id,
                             created=created,
@@ -1136,6 +1172,195 @@ class CodexPlugin(BasePlugin):
             account=account,
             proxy=proxy,
         )
+
+    def _build_native_responses_payload(
+        self,
+        request: Any,
+        model_config: PluginModelConfig,
+        variables: Dict[str, Any],
+        target_model: str,
+    ) -> Dict[str, Any]:
+        """Build a native Codex backend `/codex/responses` payload preserving Codex-specific items."""
+        raw_input = getattr(request, "input", None)
+        if isinstance(raw_input, list):
+            input_items: List[Any] = []
+            for item in raw_input:
+                if (
+                    isinstance(item, dict)
+                    and item.get("role") == "system"
+                    and item.get("type") in (None, "message")
+                ):
+                    copied = dict(item)
+                    copied["role"] = "developer"
+                    input_items.append(copied)
+                else:
+                    input_items.append(item)
+        elif isinstance(raw_input, str):
+            input_items = [{"role": "user", "content": [{"type": "input_text", "text": raw_input}]}]
+        else:
+            input_items = []
+
+        payload: Dict[str, Any] = {
+            "model": target_model,
+            "instructions": getattr(request, "instructions", None) or "",
+            "input": input_items,
+            "store": False,
+            "stream": True,
+        }
+
+        if getattr(request, "tools", None) is not None:
+            payload["tools"] = request.tools
+        if getattr(request, "tool_choice", None) is not None:
+            payload["tool_choice"] = request.tool_choice
+        if getattr(request, "parallel_tool_calls", None) is not None:
+            payload["parallel_tool_calls"] = request.parallel_tool_calls
+
+        req_reasoning = getattr(request, "reasoning", None)
+        parsed_effort = self._parse_reasoning_effort(request, model_config, variables)
+        if isinstance(req_reasoning, dict):
+            reasoning_cfg = dict(req_reasoning)
+            if parsed_effort and parsed_effort != "default":
+                reasoning_cfg["effort"] = parsed_effort
+            payload["reasoning"] = reasoning_cfg
+        elif parsed_effort and parsed_effort != "default":
+            payload["reasoning"] = {"effort": parsed_effort}
+
+        self._apply_cache_fields(payload, request)
+
+        for field_name in ("include", "text", "max_output_tokens"):
+            val = getattr(request, field_name, None)
+            if val is not None:
+                payload[field_name] = val
+
+        extra = getattr(request, "model_extra", None)
+        if isinstance(extra, dict) and extra.get("client_metadata") is not None:
+            payload["client_metadata"] = extra["client_metadata"]
+
+        return self.sanitize_payload(payload)
+
+    async def _stream_native_responses_events(
+        self,
+        url: str,
+        headers: Dict[str, str],
+        payload: Dict[str, Any],
+        timeout: float,
+        account: Optional[Account],
+        proxy: Optional[str] = None,
+    ) -> AsyncIterator[Dict[str, Any]]:
+        """Stream parsed Responses API SSE event objects directly from Codex upstream."""
+        async with httpx.AsyncClient(timeout=timeout, proxy=proxy) as client:
+            async def get_lines():
+                async with client.stream("POST", url, headers=headers, json=payload) as stream_resp:
+                    if stream_resp.status_code == 401 and account and account.extra_config.get("refresh_token"):
+                        refreshed = await codex_oauth.refresh_account_token(account)
+                        if refreshed:
+                            from llmproxy.core.manager import plugin_manager
+                            plugin_manager._save_accounts()
+                            new_headers = self.build_headers(account=account)
+                            async with client.stream("POST", url, headers=new_headers, json=payload) as retry_resp:
+                                if retry_resp.status_code >= 400:
+                                    err_bytes = await retry_resp.aread()
+                                    raise httpx.HTTPStatusError(
+                                        f"OpenAI Codex upstream error ({retry_resp.status_code}): {err_bytes.decode('utf-8', errors='replace')}",
+                                        request=retry_resp.request,
+                                        response=retry_resp,
+                                    )
+                                async for line in retry_resp.aiter_lines():
+                                    yield line
+                            return
+                    if stream_resp.status_code >= 400:
+                        err_bytes = await stream_resp.aread()
+                        raise httpx.HTTPStatusError(
+                            f"OpenAI Codex upstream error ({stream_resp.status_code}): {err_bytes.decode('utf-8', errors='replace')}",
+                            request=stream_resp.request,
+                            response=stream_resp,
+                        )
+                    async for line in stream_resp.aiter_lines():
+                        yield line
+
+            async for raw_line in get_lines():
+                line = raw_line.strip()
+                if not line or not line.startswith("data: "):
+                    continue
+                data_str = line[6:].strip()
+                if data_str == "[DONE]":
+                    break
+                try:
+                    event = json.loads(data_str)
+                except Exception:
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                ev_type = event.get("type")
+                if ev_type in ("error", "response.error"):
+                    err = event.get("error") or event
+                    msg = err.get("message") if isinstance(err, dict) else str(err)
+                    raise RuntimeError(f"OpenAI Codex upstream error: {msg}")
+                if ev_type == "response.failed":
+                    resp_obj = event.get("response") or {}
+                    err = resp_obj.get("error") or event
+                    msg = err.get("message") if isinstance(err, dict) else str(err)
+                    raise RuntimeError(f"OpenAI Codex response failed: {msg}")
+                yield event
+
+    async def responses(
+        self,
+        request: Any,
+        model_config: PluginModelConfig,
+        variables: Dict[str, Any],
+        account: Optional[Account] = None,
+    ) -> Optional[Union[Dict[str, Any], AsyncIterator[Dict[str, Any]]]]:
+        """Native OpenAI Responses API execution against ChatGPT Codex backend."""
+        sanitize_ssl_env()
+        api_key = account.api_key if account else str(variables.get("api_key") or "")
+        if self._is_test_mode(api_key, account):
+            return None
+
+        await self._ensure_token_freshness(account)
+        url, headers, target_model, proxy = self._resolve_upstream_endpoint(
+            model_config, account, variables, getattr(request, "model", None)
+        )
+        timeout = float(variables.get("timeout") or 60.0)
+        payload = self._build_native_responses_payload(
+            request, model_config, variables, target_model
+        )
+
+        if getattr(request, "stream", False):
+            return self._stream_native_responses_events(
+                url=url,
+                headers=headers,
+                payload=payload,
+                timeout=timeout,
+                account=account,
+                proxy=proxy,
+            )
+
+        final_response: Optional[Dict[str, Any]] = None
+        text_pieces: List[str] = []
+        async for event in self._stream_native_responses_events(
+            url=url,
+            headers=headers,
+            payload=payload,
+            timeout=timeout,
+            account=account,
+            proxy=proxy,
+        ):
+            ev_type = event.get("type")
+            if ev_type == "response.output_text.delta" and event.get("delta"):
+                text_pieces.append(str(event["delta"]))
+            elif ev_type in ("response.completed", "response.incomplete"):
+                resp_obj = event.get("response")
+                if isinstance(resp_obj, dict):
+                    final_response = dict(resp_obj)
+
+        if final_response is None:
+            raise RuntimeError("OpenAI Codex stream ended without response.completed event")
+
+        final_response.setdefault("object", "response")
+        final_response["model"] = getattr(request, "model", target_model) or target_model
+        if "output_text" not in final_response:
+            final_response["output_text"] = "".join(text_pieces)
+        return final_response
 
 
     # ---------------------------------------------------------------- OAuth

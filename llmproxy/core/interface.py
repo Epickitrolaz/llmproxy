@@ -45,6 +45,23 @@ class BasePlugin(ABC):
         """
         pass
 
+    async def responses(
+        self,
+        request: Any,
+        model_config: PluginModelConfig,
+        variables: Dict[str, Any],
+        account: Optional[Account] = None,
+    ) -> Optional[Union[Dict[str, Any], AsyncIterator[Dict[str, Any]]]]:
+        """Optional native OpenAI Responses API handler.
+
+        Plugins whose upstream natively speaks ``/responses`` can implement
+        this method to preserve features without a Chat Completions equivalent
+        (such as ``additional_tools``, ``namespace`` tools, ``custom_tool_call``,
+        and encrypted reasoning state). Returning ``None`` falls back to
+        ``chat_completion`` translation.
+        """
+        return None
+
     def validate_variables(self, variables: Dict[str, Any]) -> List[str]:
         """Validate variables and return a list of validation error strings, if any."""
         errors: List[str] = []
