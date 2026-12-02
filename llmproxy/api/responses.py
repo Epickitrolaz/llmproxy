@@ -120,16 +120,20 @@ def _normalize_responses_content(raw_content: Any, *, flatten_plain_text: bool =
     return normalized
 
 
-def _normalize_responses_tools(tools: Optional[List[Dict[str, Any]]]) -> Optional[List[Dict[str, Any]]]:
-    """Convert flat Responses API function tools to nested Chat Completions format."""
+def _flatten_responses_tools(tools: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+    """Expand nested ``namespace`` tool groups and convert Responses tools into Chat Completions shape."""
     if not tools:
-        return None
+        return []
     converted: List[Dict[str, Any]] = []
     for tool in tools:
         if not isinstance(tool, dict):
             converted.append(tool)
             continue
-        if tool.get("type") == "function" and "function" not in tool:
+        ttype = str(tool.get("type") or "").strip().lower()
+        if ttype == "namespace" and isinstance(tool.get("tools"), list):
+            converted.extend(_flatten_responses_tools(tool["tools"]))
+            continue
+        if ttype == "function" and "function" not in tool:
             fn_def: Dict[str, Any] = {
                 "name": tool.get("name", ""),
                 "description": tool.get("description", ""),
@@ -138,9 +142,31 @@ def _normalize_responses_tools(tools: Optional[List[Dict[str, Any]]]) -> Optiona
             if "strict" in tool:
                 fn_def["strict"] = tool["strict"]
             converted.append({"type": "function", "function": fn_def})
-        else:
-            converted.append(tool)
+            continue
+        if ttype == "custom":
+            converted.append(
+                {
+                    "type": "function",
+                    "function": {
+                        "name": tool.get("name", ""),
+                        "description": tool.get("description", ""),
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"input": {"type": "string"}},
+                            "required": ["input"],
+                        },
+                    },
+                }
+            )
+            continue
+        converted.append(tool)
     return converted
+
+
+def _normalize_responses_tools(tools: Optional[List[Dict[str, Any]]]) -> Optional[List[Dict[str, Any]]]:
+    """Convert flat/namespaced Responses API tools to nested Chat Completions format."""
+    converted = _flatten_responses_tools(tools)
+    return converted or None
 
 
 def _normalize_responses_tool_choice(
@@ -193,11 +219,18 @@ def _append_input_item(messages: List[ChatMessage], item: Any) -> None:
         messages.append(ChatMessage(role=role, content=content, name=item.get("name")))
         return
 
-    if item_type == "function_call":
+    if item_type == "additional_tools":
+        return
+
+    if item_type in ("function_call", "custom_tool_call"):
         call_id = str(item.get("call_id") or item.get("id") or f"call_{uuid.uuid4().hex[:8]}")
         name = str(item.get("name") or "")
-        raw_args = item.get("arguments", "{}")
-        args_str = raw_args if isinstance(raw_args, str) else json.dumps(raw_args)
+        if item_type == "custom_tool_call":
+            raw_args = item.get("input", "")
+            args_str = raw_args if isinstance(raw_args, str) else json.dumps(raw_args)
+        else:
+            raw_args = item.get("arguments", "{}")
+            args_str = raw_args if isinstance(raw_args, str) else json.dumps(raw_args)
         tc_entry = {
             "id": call_id,
             "type": "function",
@@ -211,7 +244,7 @@ def _append_input_item(messages: List[ChatMessage], item: Any) -> None:
             messages.append(ChatMessage(role="assistant", content=None, tool_calls=[tc_entry]))
         return
 
-    if item_type == "function_call_output":
+    if item_type in ("function_call_output", "custom_tool_call_output"):
         call_id = str(item.get("call_id") or item.get("id") or "")
         raw_output = item.get("output", "")
         if isinstance(raw_output, list):
@@ -247,15 +280,25 @@ def responses_request_to_chat_request(req: ResponsesRequest) -> ChatCompletionRe
         messages.extend(history)
 
     raw_input = req.input
+    extra_input_tools: List[Dict[str, Any]] = []
     if isinstance(raw_input, str):
         if raw_input or not messages:
             messages.append(ChatMessage(role="user", content=raw_input))
     elif isinstance(raw_input, list):
         for item in raw_input:
+            if (
+                isinstance(item, dict)
+                and str(item.get("type") or "").strip().lower() == "additional_tools"
+                and isinstance(item.get("tools"), list)
+            ):
+                extra_input_tools.extend(item["tools"])
+                continue
             _append_input_item(messages, item)
 
     if not messages:
         messages.append(ChatMessage(role="user", content=""))
+
+    combined_tools = list(req.tools or []) + extra_input_tools
 
     reasoning_effort = req.reasoning_effort
     if not reasoning_effort and isinstance(req.reasoning, dict):
@@ -276,14 +319,14 @@ def responses_request_to_chat_request(req: ResponsesRequest) -> ChatCompletionRe
     return ChatCompletionRequest(
         model=req.model,
         messages=messages,
-        temperature=req.temperature,
-        top_p=req.top_p,
+        temperature=1.0 if req.temperature is None else req.temperature,
+        top_p=1.0 if req.top_p is None else req.top_p,
         stream=bool(req.stream),
         stop=req.stop,
         max_tokens=max_tokens,
         max_completion_tokens=req.max_output_tokens,
         user=req.user,
-        tools=_normalize_responses_tools(req.tools),
+        tools=_normalize_responses_tools(combined_tools),
         tool_choice=_normalize_responses_tool_choice(req.tool_choice),
         parallel_tool_calls=req.parallel_tool_calls,
         response_format=_normalize_response_format(req.text),
@@ -364,11 +407,11 @@ def _response_envelope(
         "previous_response_id": req.previous_response_id,
         "reasoning": reasoning_cfg,
         "store": True if req.store is None else req.store,
-        "temperature": req.temperature,
+        "temperature": 1.0 if req.temperature is None else req.temperature,
         "text": req.text or {"format": {"type": "text"}},
         "tool_choice": req.tool_choice if req.tool_choice is not None else "auto",
         "tools": req.tools or [],
-        "top_p": req.top_p,
+        "top_p": 1.0 if req.top_p is None else req.top_p,
         "truncation": req.truncation or "disabled",
         "usage": usage,
         "metadata": req.metadata or {},
