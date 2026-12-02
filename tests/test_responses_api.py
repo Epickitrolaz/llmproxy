@@ -414,6 +414,216 @@ def test_responses_account_failover(monkeypatch):
         assert set(attempted) == {"acc_1", "acc_2"}
 
 
+def test_codex_native_responses_preserves_additional_tools_and_custom_tool_calls(monkeypatch):
+    codex_acc = Account(
+        id="acc_codex_live_mock",
+        provider_id="codex",
+        name="Codex OAuth",
+        api_key="real-oauth-token",
+        base_url="https://chatgpt.com/backend-api",
+    )
+    plugin_manager.accounts[codex_acc.id] = codex_acc
+
+    captured_payloads: List[Dict[str, Any]] = []
+
+    codex_cli_payload = {
+        "model": "cx/gpt-6-luna",
+        "stream": True,
+        "tool_choice": "auto",
+        "parallel_tool_calls": False,
+        "reasoning": {"effort": "medium", "context": "all_turns"},
+        "store": False,
+        "include": ["reasoning.encrypted_content"],
+        "prompt_cache_key": "sess-abc",
+        "text": {"verbosity": "low"},
+        "input": [
+            {
+                "type": "additional_tools",
+                "id": "at_1",
+                "role": "developer",
+                "tools": [
+                    {
+                        "type": "namespace",
+                        "name": "functions",
+                        "description": "",
+                        "tools": [
+                            {
+                                "type": "custom",
+                                "name": "exec",
+                                "description": "Run JS orchestrating tools",
+                            },
+                            {
+                                "type": "function",
+                                "name": "wait",
+                                "description": "Wait",
+                                "strict": False,
+                                "parameters": {"type": "object", "properties": {}},
+                            },
+                        ],
+                    }
+                ],
+            },
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Run pwd"}],
+            },
+        ],
+    }
+
+    with TestClient(app, headers={"X-Admin-Token": "test-admin-token"}) as client:
+        plugin = plugin_manager.get_plugin("codex")
+        plugin_manager.accounts[codex_acc.id] = codex_acc
+
+        async def fake_stream_events(url, headers, payload, timeout, account, proxy=None):
+            captured_payloads.append(payload)
+            yield {
+                "type": "response.created",
+                "sequence_number": 0,
+                "response": {"id": "resp_codex_1", "object": "response", "status": "in_progress", "output": []},
+            }
+            yield {
+                "type": "response.output_item.added",
+                "sequence_number": 1,
+                "output_index": 0,
+                "item": {
+                    "type": "custom_tool_call",
+                    "id": "ctc_1",
+                    "call_id": "call_exec_1",
+                    "name": "exec",
+                    "input": "",
+                    "status": "in_progress",
+                },
+            }
+            yield {
+                "type": "response.custom_tool_call_input.delta",
+                "sequence_number": 2,
+                "output_index": 0,
+                "item_id": "ctc_1",
+                "delta": "await tools.exec_command({cmd:'pwd'});",
+            }
+            yield {
+                "type": "response.output_item.done",
+                "sequence_number": 3,
+                "output_index": 0,
+                "item": {
+                    "type": "custom_tool_call",
+                    "id": "ctc_1",
+                    "call_id": "call_exec_1",
+                    "name": "exec",
+                    "input": "await tools.exec_command({cmd:'pwd'});",
+                    "status": "completed",
+                },
+            }
+            yield {
+                "type": "response.completed",
+                "sequence_number": 4,
+                "response": {
+                    "id": "resp_codex_1",
+                    "object": "response",
+                    "status": "completed",
+                    "model": "gpt-6-luna",
+                    "output": [
+                        {
+                            "type": "custom_tool_call",
+                            "id": "ctc_1",
+                            "call_id": "call_exec_1",
+                            "name": "exec",
+                            "input": "await tools.exec_command({cmd:'pwd'});",
+                            "status": "completed",
+                        }
+                    ],
+                    "usage": {
+                        "input_tokens": 120,
+                        "input_tokens_details": {"cached_tokens": 80},
+                        "output_tokens": 15,
+                        "total_tokens": 135,
+                    },
+                },
+            }
+
+        monkeypatch.setattr(plugin, "_stream_native_responses_events", fake_stream_events)
+
+        with client.stream("POST", "/v1/responses", json=codex_cli_payload) as sresp:
+            assert sresp.status_code == 200
+            events = _parse_responses_sse(sresp.read().decode("utf-8"))
+
+        assert len(captured_payloads) == 1
+        sent = captured_payloads[0]
+        assert sent["model"] == "gpt-6-luna"
+        assert "temperature" not in sent
+        assert "truncation" not in sent
+        assert sent["tool_choice"] == "auto"
+        assert sent["parallel_tool_calls"] is False
+        assert sent["include"] == ["reasoning.encrypted_content"]
+        assert sent["text"] == {"verbosity": "low"}
+        assert sent["input"][0]["type"] == "additional_tools"
+        assert sent["input"][0]["tools"][0]["type"] == "namespace"
+
+        ev_types = [ev["data"]["type"] for ev in events]
+        assert "response.custom_tool_call_input.delta" in ev_types
+        assert ev_types[-1] == "response.completed"
+        assert events[-1]["data"]["response"]["output"][0]["type"] == "custom_tool_call"
+        assert plugin_manager.logs[-1].model == "cx/gpt-6-luna"
+        assert plugin_manager.logs[-1].prompt_tokens == 120
+        assert plugin_manager.logs[-1].completion_tokens == 15
+        assert plugin_manager.logs[-1].cache_read_input_tokens == 80
+
+        # Non-streaming native Responses passthrough
+        non_stream_resp = client.post(
+            "/v1/responses",
+            json={**codex_cli_payload, "stream": False},
+        )
+        assert non_stream_resp.status_code == 200
+        ns_data = non_stream_resp.json()
+        assert ns_data["model"] == "cx/gpt-6-luna"
+        assert ns_data["output"][0]["type"] == "custom_tool_call"
+
+
+def test_responses_additional_tools_flattened_for_chat_plugins(monkeypatch):
+    captured: Dict[str, Any] = {}
+
+    async def fake_chat(request, model_config, variables, account=None):
+        captured["request"] = request
+        return ChatCompletionResponse(
+            id="chatcmpl-flat",
+            model=request.model,
+            choices=[ChatChoice(index=0, message=ChatMessage(role="assistant", content="OK"))],
+            usage=CompletionUsage(prompt_tokens=10, completion_tokens=2, total_tokens=12),
+        )
+
+    with TestClient(app, headers={"X-Admin-Token": "test-admin-token"}) as client:
+        plugin = plugin_manager.get_plugin("antigravity")
+        monkeypatch.setattr(plugin, "chat_completion", fake_chat)
+
+        resp = client.post(
+            "/v1/responses",
+            json={
+                "model": "ag/gemini-3.8-flash",
+                "input": [
+                    {
+                        "type": "additional_tools",
+                        "role": "developer",
+                        "tools": [
+                            {
+                                "type": "namespace",
+                                "name": "functions",
+                                "tools": [
+                                    {"type": "custom", "name": "exec", "description": "Run code"},
+                                    {"type": "function", "name": "read_file", "description": "Read", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}},
+                                ],
+                            }
+                        ],
+                    },
+                    {"type": "message", "role": "user", "content": "Hello"},
+                ],
+            },
+        )
+        assert resp.status_code == 200
+        tool_names = [t["function"]["name"] for t in captured["request"].tools]
+        assert tool_names == ["exec", "read_file"]
+
+
 def test_graph_crosshair_uses_svg_screen_ctm_coordinates():
     app_js = Path("llmproxy/static/app.js").read_text(encoding="utf-8")
     style_css = Path("llmproxy/static/style.css").read_text(encoding="utf-8")

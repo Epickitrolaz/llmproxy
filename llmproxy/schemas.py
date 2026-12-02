@@ -56,8 +56,8 @@ class ResponsesRequest(BaseModel):
     input: Optional[Union[str, List[Any]]] = ""
     instructions: Optional[str] = None
     stream: Optional[bool] = False
-    temperature: Optional[float] = 1.0
-    top_p: Optional[float] = 1.0
+    temperature: Optional[float] = None
+    top_p: Optional[float] = None
     max_output_tokens: Optional[int] = None
     max_tokens: Optional[int] = None
     tools: Optional[List[Dict[str, Any]]] = None

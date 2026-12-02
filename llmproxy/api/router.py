@@ -139,6 +139,13 @@ async def _invoke_plugin_completion(plugin, request, model_config, variables, ac
     return await plugin.chat_completion(request, model_config, variables)
 
 
+async def _invoke_plugin_responses(plugin, request, model_config, variables, account):
+    responses_fn = getattr(plugin, "responses", None)
+    if responses_fn is None:
+        return None
+    return await responses_fn(request, model_config, variables, account=account)
+
+
 def _usage_limit_error(provider_id: str) -> HTTPException:
     message = f"Usage limit reached for all accounts of provider '{provider_id}'."
     return HTTPException(
@@ -1061,6 +1068,245 @@ async def chat_completions(request: ChatCompletionRequest, http_request: Request
     return response
 
 
+def _sync_responses_rule_reasoning(
+    request: ResponsesRequest,
+    chat_req: ChatCompletionRequest,
+) -> ResponsesRequest:
+    """Propagate load-balancing rule reasoning overrides onto a ResponsesRequest."""
+    updates: dict[str, Any] = {}
+    if chat_req.model != request.model:
+        updates["model"] = chat_req.model
+    if chat_req.reasoning_effort is None and request.reasoning_effort is not None:
+        updates["reasoning_effort"] = None
+        updates["reasoning"] = None
+    elif chat_req.reasoning_effort and chat_req.reasoning_effort != request.reasoning_effort:
+        updates["reasoning_effort"] = chat_req.reasoning_effort
+        if isinstance(request.reasoning, dict):
+            updates["reasoning"] = {**request.reasoning, "effort": chat_req.reasoning_effort}
+        else:
+            updates["reasoning"] = {"effort": chat_req.reasoning_effort}
+    return request.model_copy(update=updates) if updates else request
+
+
+def _extract_native_responses_usage(
+    resp_obj: dict,
+    fallback_prompt_tokens: int,
+) -> Tuple[int, int, int]:
+    """Return ``(input_tokens, output_tokens, cached_tokens)`` from a Responses object."""
+    usage = resp_obj.get("usage")
+    if not isinstance(usage, dict):
+        return fallback_prompt_tokens, 0, 0
+    in_tok = int(usage.get("input_tokens") or fallback_prompt_tokens or 0)
+    out_tok = int(usage.get("output_tokens") or 0)
+    details = usage.get("input_tokens_details")
+    cached_tok = int(details.get("cached_tokens") or 0) if isinstance(details, dict) else 0
+    return in_tok, out_tok, max(0, cached_tok)
+
+
+async def _try_native_responses(
+    *,
+    request: ResponsesRequest,
+    chat_req: ChatCompletionRequest,
+    model_config: Any,
+    plugin: Any,
+    variables: dict,
+    candidates: List[Account],
+    cooldown_sec: float,
+    switch_wait: float,
+    start_time: float,
+    log_model: str,
+    prompt_tokens: int,
+    matched_api_key: Optional[Any],
+) -> Optional[Any]:
+    """Try the plugin's native ``responses`` hook across account candidates.
+
+    Returns ``None`` when the plugin declines native handling (e.g., simulation
+    mode or default ``BasePlugin.responses``), signalling fallback to
+    ``chat_completion`` translation.
+    """
+    effective_req = _sync_responses_rule_reasoning(request, chat_req)
+    excluded_proxies: Set[str] = set()
+    last_exception: Optional[Exception] = None
+    last_rate_limit = False
+
+    for idx, candidate in enumerate(candidates):
+        attempt_vars, attempt_proxy = _prepare_attempt_variables(
+            variables, candidate, plugin.metadata.id, excluded_proxies
+        )
+        iterator = None
+        try:
+            result = await _invoke_plugin_responses(
+                plugin, effective_req, model_config, attempt_vars, candidate
+            )
+            if result is None:
+                return None
+
+            if effective_req.stream:
+                iterator, buffered = await _prime_stream(result)
+
+                async def native_sse_stream() -> AsyncIterator[str]:
+                    log_id = f"resp_{uuid.uuid4().hex[:16]}"
+                    in_tok = prompt_tokens
+                    out_tok = 0
+                    cached_tok = 0
+                    final_resp_obj: Optional[dict] = None
+                    recorded = False
+
+                    def finalize_success() -> None:
+                        nonlocal recorded
+                        if recorded:
+                            return
+                        recorded = True
+                        latency_ms = round((time.time() - start_time) * 1000, 2)
+                        _record_success(
+                            log_id=log_id,
+                            log_model=log_model,
+                            plugin=plugin,
+                            matched_api_key=matched_api_key,
+                            account=candidate,
+                            proxy=attempt_proxy,
+                            latency_ms=latency_ms,
+                            prompt_tokens=in_tok,
+                            completion_tokens=out_tok,
+                            cache_read_tokens=cached_tok,
+                            cache_creation_tokens=0,
+                        )
+                        if final_resp_obj is not None:
+                            store_response(final_resp_obj, chat_req.messages, store=request.store)
+
+                    def handle_ev(ev: Any) -> Optional[str]:
+                        nonlocal log_id, in_tok, out_tok, cached_tok, final_resp_obj
+                        if isinstance(ev, str):
+                            return ev if ev.endswith("\n\n") else f"{ev}\n\n"
+                        if not isinstance(ev, dict):
+                            return None
+                        ev_type = str(ev.get("type") or "message")
+                        resp_obj = ev.get("response")
+                        if isinstance(resp_obj, dict):
+                            if resp_obj.get("id"):
+                                log_id = str(resp_obj["id"])
+                            if ev_type in ("response.completed", "response.incomplete"):
+                                final_resp_obj = dict(resp_obj)
+                                final_resp_obj["model"] = request.model
+                                in_tok, out_tok, cached_tok = _extract_native_responses_usage(
+                                    final_resp_obj, in_tok
+                                )
+                                # Record before yielding terminal event in case client closes on receipt.
+                                finalize_success()
+                        return f"event: {ev_type}\ndata: {json.dumps(ev)}\n\n"
+
+                    try:
+                        for ev in buffered:
+                            out = handle_ev(ev)
+                            if out:
+                                yield out
+                        async for ev in iterator:
+                            out = handle_ev(ev)
+                            if out:
+                                yield out
+                        finalize_success()
+                    except Exception as exc:
+                        recorded = True
+                        latency_ms = round((time.time() - start_time) * 1000, 2)
+                        _record_stream_error(
+                            log_id=log_id,
+                            log_model=log_model,
+                            plugin_id=plugin.metadata.id,
+                            matched_api_key=matched_api_key,
+                            account=candidate,
+                            proxy=attempt_proxy,
+                            cooldown_sec=cooldown_sec,
+                            latency_ms=latency_ms,
+                            prompt_tokens=in_tok,
+                            completion_tokens=out_tok,
+                            cache_read_tokens=cached_tok,
+                            cache_creation_tokens=0,
+                            exc=exc,
+                        )
+                        failed_ev = {
+                            "type": "response.failed",
+                            "response": {
+                                "id": log_id,
+                                "object": "response",
+                                "status": "failed",
+                                "model": request.model,
+                                "error": {"code": "server_error", "message": str(exc)},
+                            },
+                        }
+                        yield f"event: response.failed\ndata: {json.dumps(failed_ev)}\n\n"
+                    finally:
+                        await _close_stream(iterator)
+
+                return StreamingResponse(
+                    native_sse_stream(),
+                    media_type="text/event-stream",
+                    headers=_sse_headers(),
+                )
+
+            if not isinstance(result, dict):
+                raise TypeError(f"Plugin returned unsupported responses payload: {type(result)!r}")
+
+            resp_obj = dict(result)
+            resp_obj["model"] = request.model
+            in_tok, out_tok, cached_tok = _extract_native_responses_usage(resp_obj, prompt_tokens)
+            latency_ms = round((time.time() - start_time) * 1000, 2)
+            _record_success(
+                log_id=str(resp_obj.get("id") or f"resp_{uuid.uuid4().hex[:16]}"),
+                log_model=log_model,
+                plugin=plugin,
+                matched_api_key=matched_api_key,
+                account=candidate,
+                proxy=attempt_proxy,
+                latency_ms=latency_ms,
+                prompt_tokens=in_tok,
+                completion_tokens=out_tok,
+                cache_read_tokens=cached_tok,
+                cache_creation_tokens=0,
+            )
+            store_response(resp_obj, chat_req.messages, store=request.store)
+            return resp_obj
+        except Exception as e:
+            last_exception = e
+            last_rate_limit = _record_attempt_failure(
+                candidate, attempt_proxy, e, cooldown_sec
+            )
+            if attempt_proxy:
+                excluded_proxies.add(attempt_proxy.id)
+            if iterator is not None:
+                await _close_stream(iterator)
+            if switch_wait > 0 and not last_rate_limit and idx < len(candidates) - 1:
+                await asyncio.sleep(switch_wait)
+
+    latency_ms = round((time.time() - start_time) * 1000, 2)
+    status_code = 429 if last_rate_limit else 500
+    plugin_manager.add_log(
+        RequestLogEntry(
+            id=f"req-{uuid.uuid4().hex[:12]}",
+            model=log_model,
+            plugin_id=plugin.metadata.id,
+            api_key_id=matched_api_key.id if matched_api_key else None,
+            status="error",
+            status_code=status_code,
+            latency_ms=latency_ms,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=0,
+            error_message=str(last_exception),
+        )
+    )
+    if last_rate_limit:
+        raise _usage_limit_error(plugin.metadata.id)
+    raise HTTPException(
+        status_code=status_code,
+        detail={
+            "error": {
+                "message": f"Plugin execution error: {last_exception}",
+                "type": "server_error",
+                "code": "plugin_execution_failed",
+            }
+        },
+    )
+
+
 @router.post("/responses")
 async def create_response(request: ResponsesRequest, http_request: Request):
     """OpenAI Responses API compatible endpoint backed by all configured provider plugins."""
@@ -1200,6 +1446,23 @@ async def create_response(request: ResponsesRequest, http_request: Request):
     )
     cooldown_sec = _safe_float(variables.get("account_switch_cooldown"), 10.0)
     switch_wait = _safe_float(variables.get("account_switch_wait"), 0.0)
+
+    native_result = await _try_native_responses(
+        request=request,
+        chat_req=chat_req,
+        model_config=model_config,
+        plugin=plugin,
+        variables=variables,
+        candidates=candidates,
+        cooldown_sec=cooldown_sec,
+        switch_wait=switch_wait,
+        start_time=start_time,
+        log_model=log_model,
+        prompt_tokens=prompt_tokens,
+        matched_api_key=matched_api_key,
+    )
+    if native_result is not None:
+        return native_result
 
     if request.stream:
         iterator, buffered, current_account, current_proxy = await _open_primed_stream(
