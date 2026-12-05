@@ -744,6 +744,7 @@ class OpenCodeFreePlugin(BasePlugin):
                 headers = self._build_upstream_headers(session_id, project_id)
                 if is_relay:
                     headers["x-relay-target"] = f"{base_url.rstrip('/')}/chat/completions"
+                retry_stream = False
 
                 try:
                     async with httpx.AsyncClient(**client_kwargs) as client:
@@ -779,7 +780,8 @@ class OpenCodeFreePlugin(BasePlugin):
                                         if bypass_enabled and attempt < max_retries:
                                             logger.warning("In-stream FreeUsageLimitError detected. Rotating session...")
                                             self._get_or_rotate_session(rotate=True)
-                                            break  # retry outer loop
+                                            retry_stream = True
+                                            break  # retry the outer attempt loop
 
                                         raise RuntimeError(
                                             f"OpenCode Free Tier Limit Exceeded: {data_str}. Standard reset requires waiting for quota cooldown, or configuring an outbound proxy."
@@ -792,6 +794,8 @@ class OpenCodeFreePlugin(BasePlugin):
                                         yield ChatCompletionChunk.model_validate(chunk_dict)
                                     except Exception:
                                         continue
+                            if retry_stream:
+                                continue
                             return
 
                 except (httpx.ProxyError, httpx.ConnectError, httpx.ConnectTimeout) as conn_err:
