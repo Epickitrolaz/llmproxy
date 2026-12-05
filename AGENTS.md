@@ -199,6 +199,13 @@ belongs in the plugin file.
   Do not resolve the proxy pool yourself.
 - Raise on upstream errors with the status code and a short body excerpt. Do not
   return fake success for 401/429/5xx.
+- **Any error must fail over instead of ending the response.** Raise on every
+  failure — HTTP 4xx/5xx (including image-input rejections and temporary
+  terms-of-service locks), rate limits, transport errors, and in-band SSE error
+  payloads. Never swallow an error by returning a simulated/fake `ChatCompletionResponse`,
+  yielding placeholder chunks, or ending a stream with no result: the router can
+  only swap to the next account when the plugin raises. An internal retry is fine
+  only if it re-raises when it runs out of attempts.
 - Simulation is only for the synthetic default account or explicit
   `test`/`mock`/`dummy`/`fake`/`offline`/`sample` keys. A real account failure
   must never become a simulated response.
@@ -335,6 +342,10 @@ a real failure.
 
 - Do not simulate when a real account is in cooldown, disabled, missing a
   required credential, rate limited, or the upstream returned an error.
+- A failed request must raise so the router tries the next eligible account.
+  Do not convert an upstream failure into simulated content or an empty
+  successful stream — including image-input errors, temporary TOS locks, and
+  in-stream error events. If all accounts fail, the router returns the error.
 - Raise a clear credential error when a real account has no API key. Providers
   that intentionally allow anonymous access may still work without one.
 - Dashboard test/playground endpoints must return the real cooldown/503/auth

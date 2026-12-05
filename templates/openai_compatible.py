@@ -28,9 +28,12 @@ class OpenAICompatiblePlugin(BasePlugin):
     Generic OpenAI-compatible provider plugin.
     Compatible with Ollama, vLLM, LMStudio, LocalAI, and any OpenAI API clone.
     Supports multi-account load balancing, custom headers, streaming SSE, prompt
-    cache hints, optional reasoning_effort forwarding, and fallback simulation.
-    Upstream reasoning capabilities vary, so model cards stay unadvertised by
-    default; set reasoning_levels on custom models when the target supports it.
+    cache hints, and optional reasoning_effort forwarding. Upstream errors always
+    propagate so the router can fail over to the next account; simulation is only
+    used for explicit test keys or the synthetic default account. Upstream
+    reasoning capabilities vary, so model
+    cards stay unadvertised by default; set reasoning_levels on custom models when
+    the target supports it.
     """
 
     def __init__(self):
@@ -202,10 +205,17 @@ class OpenAICompatiblePlugin(BasePlugin):
             return "none"
         return level
 
-    def _is_test_mode(self, api_key: str, base_url: str) -> bool:
+    def _is_test_mode(
+        self, api_key: str, base_url: str, account: Optional[Account] = None
+    ) -> bool:
         key = api_key.lower().strip()
         prefixes = ("test", "mock", "sk-test", "dummy", "fake", "offline", "sample")
         if any(key.startswith(p) for p in prefixes) or key in ("test-key", "test_key", "secret123"):
+            return True
+        # The synthetic default account with no credentials is the documented
+        # offline simulation case. A real account without a key still attempts
+        # the upstream call (OpenAI-compatible servers may allow anonymous use).
+        if not key and (account is None or str(account.id or "").startswith("default-")):
             return True
         return False
 
@@ -456,26 +466,30 @@ class OpenAICompatiblePlugin(BasePlugin):
         account: Optional[Account] = None,
         proxy: Optional[str] = None,
     ) -> AsyncIterator[ChatCompletionChunk]:
-        try:
-            async with httpx.AsyncClient(timeout=60.0, proxy=proxy) as client:
-                async with client.stream("POST", url, headers=headers, json=body) as resp:
-                    resp.raise_for_status()
-                    async for line in resp.aiter_lines():
-                        line = line.strip()
-                        if not line or line.startswith(":"):
+        async with httpx.AsyncClient(timeout=60.0, proxy=proxy) as client:
+            async with client.stream("POST", url, headers=headers, json=body) as resp:
+                resp.raise_for_status()
+                async for line in resp.aiter_lines():
+                    line = line.strip()
+                    if not line or line.startswith(":"):
+                        continue
+                    if line.startswith("data: "):
+                        data = line[6:].strip()
+                        if data == "[DONE]":
+                            break
+                        try:
+                            parsed = json.loads(data)
+                        except Exception:
                             continue
-                        if line.startswith("data: "):
-                            data = line[6:].strip()
-                            if data == "[DONE]":
-                                break
-                            try:
-                                parsed = json.loads(data)
-                                yield ChatCompletionChunk.model_validate(parsed)
-                            except Exception:
-                                continue
-        except Exception:
-            async for chunk in self._mock_stream(request, model_config, account=account):
-                yield chunk
+                        if isinstance(parsed, dict) and parsed.get("error"):
+                            error = parsed["error"]
+                            message = (
+                                error.get("message")
+                                if isinstance(error, dict)
+                                else str(error)
+                            )
+                            raise RuntimeError(message or "OpenAI-compatible streaming error")
+                        yield ChatCompletionChunk.model_validate(parsed)
 
     async def chat_completion(
         self,
@@ -493,7 +507,7 @@ class OpenAICompatiblePlugin(BasePlugin):
         raw_custom_headers = str(variables.get("custom_headers") or "{}")
         target_model = model_config.upstream_model or model_config.id
 
-        if self._is_test_mode(api_key, base_url):
+        if self._is_test_mode(api_key, base_url, account=account):
             if request.stream:
                 return self._mock_stream(request, model_config, account=account)
             return self._mock_response(request, model_config, account=account)
@@ -559,15 +573,12 @@ class OpenAICompatiblePlugin(BasePlugin):
         if request.stream:
             return self._stream_request(url, headers, body, model_config, request, account=account, proxy=proxy)
 
-        try:
-            timeout = float(variables.get("timeout") or 60.0)
-            async with httpx.AsyncClient(timeout=timeout, proxy=proxy) as client:
-                resp = await client.post(url, headers=headers, json=body)
-                resp.raise_for_status()
-                data = resp.json()
-                return ChatCompletionResponse.model_validate(data)
-        except Exception:
-            return self._mock_response(request, model_config, account=account)
+        timeout = float(variables.get("timeout") or 60.0)
+        async with httpx.AsyncClient(timeout=timeout, proxy=proxy) as client:
+            resp = await client.post(url, headers=headers, json=body)
+            resp.raise_for_status()
+            data = resp.json()
+            return ChatCompletionResponse.model_validate(data)
 
 
 plugin = OpenAICompatiblePlugin()
