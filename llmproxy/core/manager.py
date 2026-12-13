@@ -1068,6 +1068,22 @@ class PluginManager:
                 return bool(getattr(model_config, "supports_vision", False))
         return False
 
+    def _target_is_routable(self, target: str) -> bool:
+        """Return True when a rule target can currently serve requests.
+
+        A target is routable when its model resolves to an enabled plugin that
+        has either no configured accounts (the synthetic default account will
+        be used) or at least one account that is not cooling down or disabled.
+        """
+        resolved = self.resolve_model(target)
+        if resolved is None:
+            return False
+        _model_config, plugin, _variables = resolved
+        accounts = self.get_accounts(plugin.metadata.id)
+        if not accounts:
+            return True
+        return bool(self.get_account_candidates(plugin.metadata.id))
+
     def select_rule_target(
         self, rule: LoadBalancingRule, require_vision: bool = False
     ) -> Optional[str]:
@@ -1089,6 +1105,15 @@ class PluginManager:
             # unroutable just because capability metadata is missing.
             if vision_targets:
                 valid_targets = vision_targets
+
+        # Skip targets whose provider currently has no available accounts
+        # (all cooling down or disabled) so a fallback chain can move to the
+        # next provider instead of repeatedly hitting the same exhausted one.
+        # When every target is unavailable, keep the original order so the
+        # primary target's own error surfaces to the client.
+        routable = [t for t in valid_targets if self._target_is_routable(t)]
+        if routable:
+            valid_targets = routable
 
         strat = (rule.strategy or "round_robin").lower().replace("-", "_")
 
