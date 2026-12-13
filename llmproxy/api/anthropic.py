@@ -410,9 +410,7 @@ class _BlockTracker:
     def close(self, index: int) -> str:
         self.open_type = None
         self.open_index = None
-        return json.dumps(
-            {"type": "content_block_stop", "index": index}
-        )
+        return _sse("content_block_stop", {"type": "content_block_stop", "index": index})
 
 
 def _sse(event: str, data: Dict[str, Any]) -> str:

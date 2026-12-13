@@ -355,6 +355,9 @@ def test_messages_streaming_event_sequence():
     assert types[0] == "message_start"
     assert "content_block_delta" in types
     assert types[-1] == "message_stop"
+    # Every block must be a named SSE event with both an event: and data: line.
+    assert all(ev["event"] for ev in events)
+    assert "content_block_stop" in types
     # message_delta with usage precedes message_stop
     assert types[-2] == "message_delta"
     final = events[-2]["data"]
