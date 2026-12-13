@@ -267,6 +267,7 @@ docker run -d --name llmproxy -p 8000:8000 -v $(pwd)/plugins:/app/plugins -v $(p
 - **Web Dashboard**: [http://localhost:8000](http://localhost:8000)
 - **Health Check**: [http://localhost:8000/health](http://localhost:8000/health)
 - **OpenAI API Base**: `http://localhost:8000/v1`
+- **Anthropic API Base**: `http://localhost:8000` (the Anthropic SDK/Claude Code appends `/v1/messages` itself)
 
 The dashboard is responsive: on phones and narrow windows the header collapses
 into a compact two-row layout, navigation tabs scroll horizontally, tables keep
@@ -401,6 +402,57 @@ curl -X POST http://localhost:8000/v1/responses \
     "reasoning": {"effort": "medium"}
   }'
 ```
+
+#### Anthropic Messages API (`/v1/messages`)
+The `/v1/messages` and `/v1/messages/count_tokens` endpoints speak Anthropic's
+native Messages API, so Anthropic-protocol clients can route any configured
+provider (for example a Claude provider backed by API credits) through
+LLMProxy. Requests are translated to the internal chat surface and run through
+the same model resolution, account selection, failover, proxy pools, usage, and
+logging machinery as `/v1/chat/completions`. Streaming uses the full Anthropic
+SSE event stream (`message_start`, `content_block_start/delta/stop`,
+`message_delta`, `message_stop`), including `thinking` and `tool_use` blocks.
+Errors are returned in Anthropic's error envelope.
+```bash
+curl -X POST http://localhost:8000/v1/messages \
+  -H "Content-Type: application/json" \
+  -H "x-api-key: sk-proxy-your-key" \
+  -H "anthropic-version: 2023-06-01" \
+  -d '{
+    "model": "ap/claude-sonnet-5-5",
+    "max_tokens": 256,
+    "system": "Be concise.",
+    "messages": [{"role": "user", "content": "Hello!"}]
+  }'
+```
+
+Notes:
+
+- `thinking: {"type": "enabled", "budget_tokens": N}` maps onto the model's
+  reasoning effort levels (`disabled` maps to `none`).
+- `system` blocks, `cache_control` hints, tools, `tool_choice`, `tool_use` /
+  `tool_result` blocks, and base64 or URL image blocks are all translated.
+- Assistant `thinking` blocks are returned without a signature; Anthropic
+  provider templates replay the signed blocks they cached proxy-side for the
+  current tool loop, so round-tripped unsigned blocks stay safe.
+
+### Using with Claude Code
+
+Point Claude Code at LLMProxy with environment variables (for example in
+`~/.claude/settings.json` under `env`, or your shell profile):
+
+```json
+{
+  "env": {
+    "ANTHROPIC_BASE_URL": "http://10.0.0.110:8080",
+    "ANTHROPIC_AUTH_TOKEN": "sk-proxy-your-key",
+    "ANTHROPIC_MODEL": "ap/claude-sonnet-5-5",
+    "ANTHROPIC_SMALL_FAST_MODEL": "ap/claude-haiku-5-5"
+  }
+}
+```
+
+Remove any direct `ANTHROPIC_API_KEY` so requests go through the proxy instead.
 
 ### Using Official OpenAI Python SDK
 

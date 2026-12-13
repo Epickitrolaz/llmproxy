@@ -103,6 +103,12 @@ except ImportError:
     pass
 
 try:
+    from llmproxy.api.anthropic import router as anthropic_router
+    app.include_router(anthropic_router)
+except ImportError:
+    pass
+
+try:
     from llmproxy.dashboard.auth import router as dashboard_auth_router
     app.include_router(dashboard_auth_router)
 except ImportError:
