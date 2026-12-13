@@ -1370,7 +1370,14 @@ class AnthropicProxyPlugin(BasePlugin):
             async with client.stream("POST", url, headers=headers, json=body) as response:
                 if account is not None:
                     capture_rate_limit_headers(account, response.headers)
-                response.raise_for_status()
+                if response.status_code >= 400:
+                    # Surface the upstream reason (credit balance, TOS lock,
+                    # invalid request, ...) so the router and the client see
+                    # the actual failure instead of a bare status code.
+                    detail = (await response.aread()).decode("utf-8", "replace")[:500]
+                    raise RuntimeError(
+                        f"Anthropic upstream returned {response.status_code}: {detail}"
+                    )
                 async for line in response.aiter_lines():
                     line = line.strip()
                     if not line or line.startswith(":"):
@@ -1637,7 +1644,14 @@ class AnthropicProxyPlugin(BasePlugin):
             response = await client.post(url, headers=headers, json=payload)
             if account is not None:
                 capture_rate_limit_headers(account, response.headers)
-            response.raise_for_status()
+            if response.status_code >= 400:
+                # Surface the upstream reason (credit balance, TOS lock,
+                # invalid request, ...) so the router and the client see
+                # the actual failure instead of a bare status code.
+                detail = response.text[:500]
+                raise RuntimeError(
+                    f"Anthropic upstream returned {response.status_code}: {detail}"
+                )
             data = response.json()
 
         text_parts: List[str] = []

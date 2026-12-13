@@ -363,6 +363,8 @@ def test_real_anthropic_response_is_translated(monkeypatch):
     captured = {}
 
     class FakeResponse:
+        status_code = 200
+
         def raise_for_status(self):
             return None
 
@@ -468,6 +470,8 @@ def _fake_httpx_client(monkeypatch, *, payload=None, sse_lines=None, captured=No
     """Install a fake AsyncClient that serves one non-stream or stream response."""
 
     class FakeResponse:
+        status_code = 200
+
         def raise_for_status(self):
             return None
 
@@ -1121,3 +1125,73 @@ def test_streaming_same_model_has_no_downgrade_notice(monkeypatch):
         for chunk in chunks
         if chunk.choices
     )
+
+
+def test_upstream_error_surfaces_status_and_body_excerpt(monkeypatch):
+    """Upstream 4xx/5xx failures raise with the status code and body text."""
+
+    class ErrorResponse:
+        status_code = 400
+
+        async def aread(self):
+            return (
+                b'{"type":"error","error":{"type":"invalid_request_error",'
+                b'"message":"Your credit balance is too low to access the '
+                b'Anthropic API."}}'
+            )
+
+        @property
+        def text(self):
+            return (
+                '{"type":"error","error":{"type":"invalid_request_error",'
+                '"message":"Your credit balance is too low to access the '
+                'Anthropic API."}}'
+            )
+
+    class StreamContext:
+        async def __aenter__(self):
+            return ErrorResponse()
+
+        async def __aexit__(self, *args):
+            return False
+
+    class FailingClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            return ErrorResponse()
+
+        def stream(self, method, url, headers=None, json=None):
+            return StreamContext()
+
+    monkeypatch.setattr(anthropic_module.httpx, "AsyncClient", FailingClient)
+
+    plugin = AnthropicProxyPlugin()
+    model = _model()
+
+    request = ChatCompletionRequest(
+        model=model.id,
+        messages=[ChatMessage(role="user", content="hi")],
+        stream=False,
+    )
+    with pytest.raises(RuntimeError) as exc_info:
+        asyncio.run(plugin.chat_completion(request, model, {"api_key": "sk-live-123"}))
+    assert "400" in str(exc_info.value)
+    assert "credit balance is too low" in str(exc_info.value)
+
+    stream_request = ChatCompletionRequest(
+        model=model.id,
+        messages=[ChatMessage(role="user", content="hi")],
+        stream=True,
+    )
+    with pytest.raises(RuntimeError) as stream_exc:
+        asyncio.run(_collect_stream(plugin, stream_request, model))
+    assert "400" in str(stream_exc.value)
+    assert "credit balance is too low" in str(stream_exc.value)
