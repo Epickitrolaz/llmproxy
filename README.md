@@ -268,6 +268,7 @@ docker run -d --name llmproxy -p 8000:8000 -v $(pwd)/plugins:/app/plugins -v $(p
 - **Health Check**: [http://localhost:8000/health](http://localhost:8000/health)
 - **OpenAI API Base**: `http://localhost:8000/v1`
 - **Anthropic API Base**: `http://localhost:8000` (the Anthropic SDK/Claude Code appends `/v1/messages` itself)
+- **Muse Code Base**: `http://localhost:8000` (or `http://localhost:8000/v1`) — serves `GET /muse-code/models` and `POST /responses` (plus `/v1/responses`), mapping native Muse model IDs like `muse-ember-1.1` to active provider models such as `ocg/muse-ember-1.1`
 
 The dashboard is responsive: on phones and narrow windows the header collapses
 into a compact two-row layout, navigation tabs scroll horizontally, tables keep
