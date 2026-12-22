@@ -85,6 +85,11 @@ _THINKING_BLOCKS_LIMIT = 512
 # using ``usage.iterations`` only to reject unrelated alias/date differences.
 FALLBACK_NOTICE_TEMPLATE = "The model has been downgraded to {model}"
 FALLBACK_BETA_HEADER = "server-side-fallback-2026-07-01"
+# Preserved-thinking models reject a replayed thinking block when an earlier
+# part of the request changed (for example a client updating its tool list).
+# Opt into Anthropic's prefix-mismatch control so stale blocks are dropped
+# instead of failing the whole request.
+THINKING_BINDING_BETA_HEADER = "thinking-binding-controls-2026-08-01"
 
 
 def _normalize_model_id(value: Any) -> str:
@@ -141,7 +146,7 @@ class AnthropicProxyPlugin(BasePlugin):
                 "Anthropic Claude Messages API provider with streaming, tool calls, "
                 "and extended thinking support"
             ),
-            version="2.2.0",
+            version="2.3.0",
             author="Anthropic",
             enabled=True,
             filename="anthropic_proxy.py",
@@ -485,6 +490,7 @@ class AnthropicProxyPlugin(BasePlugin):
     def _beta_header(
         request: ChatCompletionRequest,
         fallbacks: Optional[Any],
+        thinking_active: bool = False,
     ) -> Optional[str]:
         """Return the ``anthropic-beta`` header value for the request."""
         extra = request.extra_body if isinstance(request.extra_body, dict) else {}
@@ -496,6 +502,8 @@ class AnthropicProxyPlugin(BasePlugin):
             values = [str(item).strip() for item in raw if str(item).strip()]
         if fallbacks and FALLBACK_BETA_HEADER not in values:
             values.append(FALLBACK_BETA_HEADER)
+        if thinking_active and THINKING_BINDING_BETA_HEADER not in values:
+            values.append(THINKING_BINDING_BETA_HEADER)
         return ",".join(values) or None
 
 
@@ -985,6 +993,7 @@ class AnthropicProxyPlugin(BasePlugin):
                 payload["thinking"] = {
                     "type": "adaptive",
                     "display": self._resolve_thinking_display(request, variables),
+                    "block_binding": {"prefix_mismatch_behavior": "drop_block"},
                 }
                 payload["output_config"] = {"effort": effort}
             elif budget is not None:
@@ -1612,7 +1621,11 @@ class AnthropicProxyPlugin(BasePlugin):
             "anthropic-version": version,
             "content-type": "application/json",
         }
-        beta = self._beta_header(request, self._resolve_fallbacks(request, variables))
+        beta = self._beta_header(
+            request,
+            self._resolve_fallbacks(request, variables),
+            thinking_active="thinking" in payload,
+        )
         if beta:
             headers["anthropic-beta"] = beta
         url = f"{base_url}/messages"

@@ -114,6 +114,7 @@ def test_base_model_with_effort_builds_expected_thinking_payload():
             assert payload["thinking"] == {
                 "type": "adaptive",
                 "display": "summarized",
+                "block_binding": {"prefix_mismatch_behavior": "drop_block"},
             }
             assert payload["output_config"] == {"effort": level}
 
@@ -203,7 +204,11 @@ def test_payload_enables_thinking_and_omits_sampling():
         reasoning_effort="high",
     )
     payload = plugin._build_payload(request, _model(), {"reasoning_effort": "medium"})
-    assert payload["thinking"] == {"type": "adaptive", "display": "summarized"}
+    assert payload["thinking"] == {
+        "type": "adaptive",
+        "display": "summarized",
+        "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+    }
     assert payload["output_config"] == {"effort": "high"}
     assert "temperature" not in payload
     assert "top_p" not in payload
@@ -416,7 +421,12 @@ def test_real_anthropic_response_is_translated(monkeypatch):
     assert captured["json"]["thinking"] == {
         "type": "adaptive",
         "display": "summarized",
+        "block_binding": {"prefix_mismatch_behavior": "drop_block"},
     }
+    assert (
+        "thinking-binding-controls-2026-08-01"
+        in captured["headers"]["anthropic-beta"]
+    )
     assert captured["json"]["output_config"] == {"effort": "high"}
     assert response.choices[0].message.content == "Hello from Claude."
     assert response.choices[0].message.reasoning_content == "Let me think."
@@ -786,10 +796,15 @@ def test_payload_asks_for_summarized_thinking_and_can_opt_out():
     assert plugin._build_payload(request, model, {})["thinking"] == {
         "type": "adaptive",
         "display": "summarized",
+        "block_binding": {"prefix_mismatch_behavior": "drop_block"},
     }
     assert plugin._build_payload(
         request, model, {"thinking_display": "omitted"}
-    )["thinking"] == {"type": "adaptive", "display": "omitted"}
+    )["thinking"] == {
+        "type": "adaptive",
+        "display": "omitted",
+        "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+    }
 
     # A client-supplied thinking.display wins over the provider default.
     override = ChatCompletionRequest(
@@ -801,7 +816,11 @@ def test_payload_asks_for_summarized_thinking_and_can_opt_out():
     )
     assert plugin._build_payload(
         override, model, {"thinking_display": "omitted"}
-    )["thinking"] == {"type": "adaptive", "display": "summarized"}
+    )["thinking"] == {
+        "type": "adaptive",
+        "display": "summarized",
+        "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+    }
 
 
 def test_payload_forwards_fallbacks_and_beta_header(monkeypatch):
