@@ -1307,6 +1307,45 @@ async def _try_native_responses(
     )
 
 
+def _resolve_upstream_model_alias(model_id: str) -> str:
+    """Map an unprefixed ``upstream_model`` ID to its active plugin model ID.
+
+    Clients like Muse Code 1.5.1 send native Meta model IDs (e.g.
+    ``muse-ember-1.1``) rather than LLMProxy's prefixed ID
+    (``ocg/muse-ember-1.1``). Exact matches on enabled rules or active models
+    always win; otherwise we fall back to an active model whose
+    ``upstream_model`` matches, preferring ``opencode_go``.
+    """
+    if not model_id:
+        return model_id
+    base_id, level = split_reasoning_suffix(model_id)
+    for rule in plugin_manager.get_load_balancing_rules():
+        if rule.enabled and rule.model_id in (model_id, base_id):
+            return model_id
+
+    active_models = plugin_manager.get_all_active_models()
+    for model_config, _plugin in active_models:
+        if model_config.id in (model_id, base_id):
+            return model_id
+
+    preferred: Optional[str] = None
+    fallback: Optional[str] = None
+    for model_config, plugin in active_models:
+        upstream = (getattr(model_config, "upstream_model", None) or "").strip()
+        if not upstream or upstream != base_id:
+            continue
+        if plugin.metadata.id == "opencode_go":
+            preferred = model_config.id
+            break
+        if fallback is None:
+            fallback = model_config.id
+
+    matched = preferred or fallback
+    if not matched:
+        return model_id
+    return f"{matched}:{level}" if level else matched
+
+
 @router.post("/responses")
 async def create_response(request: ResponsesRequest, http_request: Request):
     """OpenAI Responses API compatible endpoint backed by all configured provider plugins."""
@@ -1440,6 +1479,10 @@ async def create_response(request: ResponsesRequest, http_request: Request):
         )
         store_response(resp_obj, chat_req.messages, store=request.store)
         return resp_obj
+
+    resolved_model_id = _resolve_upstream_model_alias(chat_req.model)
+    if resolved_model_id != chat_req.model:
+        chat_req = chat_req.model_copy(update={"model": resolved_model_id})
 
     chat_req, model_config, plugin, variables, log_model, candidates = _resolve_execution_target(
         chat_req, start_time, prompt_tokens, matched_api_key

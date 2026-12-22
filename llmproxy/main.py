@@ -109,6 +109,12 @@ except ImportError:
     pass
 
 try:
+    from llmproxy.api.muse import router as muse_router
+    app.include_router(muse_router)
+except ImportError:
+    pass
+
+try:
     from llmproxy.dashboard.auth import router as dashboard_auth_router
     app.include_router(dashboard_auth_router)
 except ImportError:

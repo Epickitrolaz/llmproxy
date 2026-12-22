@@ -61,6 +61,8 @@ REASONING_SUFFIXES: Tuple[Tuple[str, str], ...] = (
     ("-none", "none"),
     (":off", "none"),
     ("-off", "none"),
+    (":minimal", "minimal"),
+    ("-minimal", "minimal"),
     (":low", "low"),
     ("-low", "low"),
     (":medium", "medium"),
@@ -73,7 +75,7 @@ REASONING_SUFFIXES: Tuple[Tuple[str, str], ...] = (
     ("-max", "max"),
 )
 
-EFFORT_LEVELS = ("none", "low", "medium", "high", "xhigh", "max")
+EFFORT_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 
 # Models included with OpenCode Go at the time this template was written.
 # The list changes as OpenCode tests new models; users can add or remove
@@ -276,6 +278,15 @@ DEFAULT_MODELS: List[PluginModelConfig] = [
         max_tokens=131072,
     ),
     PluginModelConfig(
+        id="ocg/muse-ember-1.1",
+        name="Muse Ember 1.1",
+        upstream_model="muse-ember-1.1",
+        context_window=1048576,
+        max_tokens=270000,
+        reasoning_levels=["minimal", "low", "medium", "high", "xhigh", "max"],
+        supports_vision=True,
+    ),
+    PluginModelConfig(
         id="ocg/muse-spark-1.3-contributor",
         name="Muse Spark 1.3 Contributor",
         upstream_model="muse-spark-1.3-contributor",
@@ -305,8 +316,10 @@ DEFAULT_MODELS: List[PluginModelConfig] = [
     ),
 ]
 for _model in DEFAULT_MODELS:
-    _model.supports_vision = infer_vision_support(_model.id, _model.name)
-    _model.reasoning_levels = list(EFFORT_LEVELS)
+    if not _model.supports_vision:
+        _model.supports_vision = infer_vision_support(_model.id, _model.name)
+    if not _model.reasoning_levels:
+        _model.reasoning_levels = list(EFFORT_LEVELS)
 
 TEST_KEY_PREFIXES = ("test", "mock", "sk-test", "dummy", "fake", "offline", "sample")
 TEST_KEYS = ("test-key", "test_key", "secret123")
