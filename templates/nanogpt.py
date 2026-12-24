@@ -1,8 +1,10 @@
 """NanoGPT OpenAI-compatible provider plugin for LLMProxy.
 
 Speaks the OpenAI Chat Completions protocol against ``https://nano-gpt.com/api/v1``
-(or ``https://api.nano-gpt.com/api/v1``) with live balance and subscription usage
-reporting through ``fetch_usage_quota``.
+with live balance and subscription usage reporting through ``fetch_usage_quota``.
+The legacy ``https://api.nano-gpt.com/api/v1`` host is accepted as a configuration
+alias, but it does not expose every model, so chat completions are always sent to
+the canonical ``nano-gpt.com`` host.
 """
 
 from __future__ import annotations
@@ -12,6 +14,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any, AsyncIterator, Dict, List, Optional, Union
+from urllib.parse import urlparse, urlunparse
 
 import httpx
 
@@ -31,8 +34,27 @@ from llmproxy.schemas import (
 )
 
 DEFAULT_BASE_URL = "https://nano-gpt.com/api/v1"
+LEGACY_API_HOST = "api.nano-gpt.com"
+CANONICAL_HOST = "nano-gpt.com"
 TEST_KEY_PREFIXES = ("test", "mock", "sk-test", "dummy", "fake", "offline", "sample")
 TEST_KEYS = ("test-key", "test_key", "secret123")
+
+
+def canonical_chat_base_url(base_url: str) -> str:
+    """Return the canonical inference base URL for NanoGPT chat requests.
+
+    ``api.nano-gpt.com`` shares the API but returns ``model_not_supported`` for
+    models such as ``uncensoredlabs/mistral-5-nano-abliterated``. Preserve any
+    custom host and the configured path while normalizing the legacy API alias.
+    """
+    value = (base_url or "").strip()
+    if not value:
+        return DEFAULT_BASE_URL
+    parsed = urlparse(value)
+    if (parsed.hostname or "").lower() == LEGACY_API_HOST:
+        netloc = f"{CANONICAL_HOST}:{parsed.port}" if parsed.port else CANONICAL_HOST
+        return urlunparse(parsed._replace(netloc=netloc))
+    return value
 
 
 class NanoGPTPlugin(BasePlugin):
@@ -353,7 +375,7 @@ class NanoGPTPlugin(BasePlugin):
                 return self._mock_stream(request, model_config, account=account)
             return self._mock_response(request, model_config, account=account)
 
-        base_url = (
+        base_url = canonical_chat_base_url(
             account.base_url
             if (account and account.base_url)
             else str(variables.get("base_url") or DEFAULT_BASE_URL)
