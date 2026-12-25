@@ -157,7 +157,7 @@ provider's native ID in `upstream_model`:
 
 | Template | Prefix | Example exposed ID |
 |---|---|---|
-| `agentrouter` | `ar` | `ar/gpt-5.6-sol` |
+| `agentrouter` | `ar` | `ar/deepseek-v4.1-flash` |
 | `anthropic_proxy` | `ap` | `ap/claude-opus-5-5` |
 | `antigravity` | `ag` | `ag/gemini-3.8-flash` |
 | `cloudflare_workers_ai` | `cf` | `cf/openai/gpt-oss-120b` |

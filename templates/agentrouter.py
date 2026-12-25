@@ -44,6 +44,7 @@ logger = logging.getLogger("llmproxy.plugin.agentrouter")
 
 DEFAULT_BASE_URL = "https://agentrouter.org"
 DEFAULT_USER_AGENT = "opencode/1.0.180"
+DEFAULT_GEMINI_USER_AGENT = "antigravity/1.0.0"
 DEFAULT_ANTHROPIC_USER_AGENT = "claude-cli/1.0.108 (external, cli)"
 DEFAULT_ANTHROPIC_VERSION = "2023-06-01"
 DEFAULT_ANTHROPIC_BETA = "claude-code-20250219,oauth-2025-04-20"
@@ -54,6 +55,15 @@ PROTOCOL_ANTHROPIC = "anthropic"
 PROTOCOL_OPENAI = "openai"
 
 RESPONSES_REASONING_LEVELS: Tuple[str, ...] = (
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+)
+CHAT_REASONING_LEVELS: Tuple[str, ...] = (
+    "none",
     "minimal",
     "low",
     "medium",
@@ -233,7 +243,18 @@ def _reasoning_text(block: Any) -> str:
 
 
 class AgentRouterPlugin(BasePlugin):
-    """AgentRouter gateway provider (Responses, Anthropic, and Chat protocols)."""
+    """AgentRouter gateway provider (Responses, Anthropic, and Chat protocols).
+
+    Targets the ``agentrouter.org`` New API gateway (official mirror:
+    ``https://ps.air-outer.com``; ``co.agentrouter.org`` is a separate
+    enterprise portal with separate API keys). Responses do not include
+    rate-limit headers, so ``supports_usage_meter`` stays ``False``.
+
+    Model availability depends on the account's group: ``deepseek-v4.1-flash``
+    is available on ``default``, while ``gpt-6.3-astra`` (Responses API only)
+    and ``gemini-4-*`` require elevated groups (``core``/``core1``/``neon``/
+    ``svip``/``test``).
+    """
 
     def __init__(self) -> None:
         self._metadata = PluginMetadata(
@@ -254,7 +275,10 @@ class AgentRouterPlugin(BasePlugin):
                     label="Base URL",
                     type="string",
                     default=DEFAULT_BASE_URL,
-                    description="AgentRouter gateway root (without /v1)",
+                    description=(
+                        "AgentRouter gateway root (without /v1). Official mirror: "
+                        "https://ps.air-outer.com"
+                    ),
                 ),
                 PluginVariable(
                     name="protocol",
@@ -411,71 +435,50 @@ class AgentRouterPlugin(BasePlugin):
             ],
             models=[
                 PluginModelConfig(
-                    id="ar/gpt-5.6-sol",
-                    name="GPT-5.6 Sol",
-                    upstream_model="gpt-5.6-sol",
-                    context_window=272000,
-                    max_tokens=65536,
-                    supports_vision=True,
-                    reasoning_levels=list(RESPONSES_REASONING_LEVELS),
-                    parameters={"protocol": "responses"},
-                ),
-                PluginModelConfig(
-                    id="ar/gpt-6.1-sol",
-                    name="GPT-6.1 Sol",
-                    upstream_model="gpt-6.1-sol",
-                    context_window=272000,
-                    max_tokens=65536,
-                    supports_vision=True,
-                    reasoning_levels=list(RESPONSES_REASONING_LEVELS),
-                    parameters={"protocol": "responses"},
-                ),
-                PluginModelConfig(
-                    id="ar/gpt-6-astra",
-                    name="GPT-6 Astra",
-                    upstream_model="gpt-6-astra",
-                    context_window=272000,
-                    max_tokens=65536,
-                    supports_vision=True,
-                    reasoning_levels=list(RESPONSES_REASONING_LEVELS),
-                    parameters={"protocol": "responses"},
-                ),
-                PluginModelConfig(
-                    id="ar/claude-opus-5",
-                    name="Claude Opus 5",
-                    upstream_model="claude-opus-5",
-                    context_window=200000,
-                    max_tokens=64000,
-                    supports_vision=True,
-                    reasoning_levels=list(ANTHROPIC_REASONING_LEVELS),
-                    parameters={"protocol": "anthropic"},
-                ),
-                PluginModelConfig(
-                    id="ar/claude-opus-4-8",
-                    name="Claude Opus 4.8",
-                    upstream_model="claude-opus-4-8",
-                    context_window=200000,
-                    max_tokens=64000,
-                    supports_vision=True,
-                    reasoning_levels=list(ANTHROPIC_REASONING_LEVELS),
-                    parameters={"protocol": "anthropic"},
-                ),
-                PluginModelConfig(
-                    id="ar/glm-5.3",
-                    name="GLM 5.3",
-                    upstream_model="glm-5.3",
+                    id="ar/deepseek-v4.1-flash",
+                    name="DeepSeek V4.1 Flash",
+                    upstream_model="deepseek-v4.1-flash",
                     context_window=128000,
                     max_tokens=32768,
-                    supports_vision=False,
+                    supports_vision=True,
+                    reasoning_levels=list(CHAT_REASONING_LEVELS),
                     parameters={"protocol": "openai"},
                 ),
                 PluginModelConfig(
-                    id="ar/deepseek-v4-flash",
-                    name="DeepSeek V4 Flash",
-                    upstream_model="deepseek-v4-flash",
-                    context_window=128000,
-                    max_tokens=32768,
-                    supports_vision=False,
+                    id="ar/gpt-6.3-astra",
+                    name="GPT-6.3 Astra",
+                    upstream_model="gpt-6.3-astra",
+                    context_window=272000,
+                    max_tokens=65536,
+                    supports_vision=True,
+                    reasoning_levels=list(RESPONSES_REASONING_LEVELS),
+                    parameters={"protocol": "responses"},
+                ),
+                PluginModelConfig(
+                    id="ar/gemini-4-carbon",
+                    name="Gemini 4 Carbon",
+                    upstream_model="gemini-4-carbon",
+                    context_window=1000000,
+                    max_tokens=65536,
+                    supports_vision=True,
+                    parameters={"protocol": "openai"},
+                ),
+                PluginModelConfig(
+                    id="ar/gemini-4-neon",
+                    name="Gemini 4 Neon",
+                    upstream_model="gemini-4-neon",
+                    context_window=1000000,
+                    max_tokens=65536,
+                    supports_vision=True,
+                    parameters={"protocol": "openai"},
+                ),
+                PluginModelConfig(
+                    id="ar/gemini-4-neon1",
+                    name="Gemini 4 Neon 1",
+                    upstream_model="gemini-4-neon1",
+                    context_window=1000000,
+                    max_tokens=65536,
+                    supports_vision=True,
                     parameters={"protocol": "openai"},
                 ),
             ],
@@ -592,17 +595,25 @@ class AgentRouterPlugin(BasePlugin):
         api_key: str,
         variables: Dict[str, Any],
         account: Optional[Account] = None,
+        upstream_model: str = "",
     ) -> Dict[str, str]:
-        default_ua = (
-            DEFAULT_ANTHROPIC_USER_AGENT
-            if protocol == PROTOCOL_ANTHROPIC
-            else DEFAULT_USER_AGENT
-        )
-        ua_setting = (
-            variables.get("anthropic_user_agent")
-            if protocol == PROTOCOL_ANTHROPIC
-            else variables.get("user_agent")
-        )
+        is_gemini = protocol == PROTOCOL_OPENAI and "gemini" in str(upstream_model or "").lower()
+        if protocol == PROTOCOL_ANTHROPIC:
+            default_ua = DEFAULT_ANTHROPIC_USER_AGENT
+            ua_setting = variables.get("anthropic_user_agent")
+        elif is_gemini:
+            default_ua = DEFAULT_GEMINI_USER_AGENT
+            configured_ua = str(variables.get("user_agent") or "").strip()
+            # AgentRouter recommends Antigravity (agy) for Gemini models; use it
+            # when the provider still has its default OpenCode User-Agent.
+            ua_setting = (
+                DEFAULT_GEMINI_USER_AGENT
+                if not configured_ua or configured_ua == DEFAULT_USER_AGENT
+                else configured_ua
+            )
+        else:
+            default_ua = DEFAULT_USER_AGENT
+            ua_setting = variables.get("user_agent")
         if account and account.extra_config.get("user_agent"):
             ua_setting = account.extra_config.get("user_agent")
         user_agent = AgentRouterPlugin._user_agent(ua_setting, default_ua)
@@ -756,6 +767,14 @@ class AgentRouterPlugin(BasePlugin):
     # ------------------------------------------------------------------
 
     @staticmethod
+    def _normalize_chat_finish_reason(reason: Any) -> Any:
+        # AgentRouter's OpenAI-compatible shim sometimes emits Anthropic's
+        # "max_tokens" stop reason for truncated completions.
+        if reason == "max_tokens":
+            return "length"
+        return reason
+
+    @staticmethod
     def _chat_message_dict(message: ChatMessage) -> Dict[str, Any]:
         payload = message.model_dump(exclude_none=True)
         content = payload.get("content")
@@ -893,6 +912,11 @@ class AgentRouterPlugin(BasePlugin):
                         chunk = ChatCompletionChunk.model_validate(event)
                     except Exception:
                         continue
+                    for choice in chunk.choices:
+                        if choice.finish_reason is not None:
+                            choice.finish_reason = self._normalize_chat_finish_reason(
+                                choice.finish_reason
+                            )
                     if chunk.usage is not None:
                         last_usage = chunk.usage
                     if any(choice.finish_reason for choice in chunk.choices):
@@ -2481,7 +2505,9 @@ class AgentRouterPlugin(BasePlugin):
             (account.base_url if account and account.base_url else "")
             or str(variables.get("base_url") or DEFAULT_BASE_URL)
         )
-        headers = self._headers(protocol, api_key, variables, account)
+        headers = self._headers(
+            protocol, api_key, variables, account, upstream_model=upstream_model
+        )
         proxy = self._proxy(variables, account)
         timeout = self._timeout(variables)
 
@@ -2544,6 +2570,11 @@ class AgentRouterPlugin(BasePlugin):
         if not data.get("id"):
             data["id"] = f"chatcmpl-ar-{uuid.uuid4().hex[:12]}"
         data.setdefault("model", model_config.id)
+        for choice in data.get("choices") or []:
+            if isinstance(choice, dict) and choice.get("finish_reason") is not None:
+                choice["finish_reason"] = self._normalize_chat_finish_reason(
+                    choice["finish_reason"]
+                )
         return ChatCompletionResponse.model_validate(data)
 
 
