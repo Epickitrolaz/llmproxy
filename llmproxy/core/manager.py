@@ -107,6 +107,7 @@ class PluginManager:
         self.stats_file = self.data_dir / "stats.json"
         self.usage_history_file = self.data_dir / "usage_history.json"
         self.usage_history: Dict[str, Dict[str, Any]] = {}
+        self._usage_history_version: int = 0
         self.total_requests_count: int = 0
 
         # Write optimization state
@@ -376,8 +377,8 @@ class PluginManager:
             if self._usage_history_timer:
                 self._usage_history_timer.cancel()
                 self._usage_history_timer = None
-            snapshot = json.loads(json.dumps(self.usage_history))
-        self._atomic_write(self.usage_history_file, json.dumps(snapshot, indent=2))
+            payload = json.dumps(self.usage_history, separators=(",", ":"))
+        self._atomic_write(self.usage_history_file, payload)
 
     def _schedule_usage_history_save(self) -> None:
         """Debounce usage history writes to disk."""
@@ -399,8 +400,8 @@ class PluginManager:
             if self._usage_history_timer:
                 self._usage_history_timer.cancel()
                 self._usage_history_timer = None
-            snapshot = json.loads(json.dumps(self.usage_history))
-        self._atomic_write(self.usage_history_file, json.dumps(snapshot, indent=2))
+            payload = json.dumps(self.usage_history, separators=(",", ":"))
+        self._atomic_write(self.usage_history_file, payload)
 
     def record_usage_pools(
         self,
@@ -517,6 +518,8 @@ class PluginManager:
                     series["points"] = pruned
 
         if updated:
+            with self._write_lock:
+                self._usage_history_version += 1
             self._schedule_usage_history_save()
         return updated
 
@@ -570,18 +573,41 @@ class PluginManager:
         since: Optional[float] = None,
         provider_ids: Optional[Set[str]] = None,
     ) -> Dict[str, Any]:
-        """Return persisted usage % time-series grouped by pool, filtered to active metered providers."""
+        """Return persisted usage % time-series grouped by pool, filtered to active metered providers.
+
+        Always returns the full ``providers`` list (for enabled metered providers
+        with history in the requested time window) so callers only need a single
+        pass even when ``provider_ids`` filters ``series``.
+        """
         series_list: List[Dict[str, Any]] = []
         providers_map: Dict[str, Dict[str, Any]] = {}
 
         with self._write_lock:
-            snapshot = json.loads(json.dumps(self.usage_history))
+            # Shallow-copy the series metadata and filter points directly under
+            # the lock instead of round-tripping the full history through JSON.
+            raw_items = [
+                (
+                    pool_id,
+                    str(raw_series.get("provider_id") or ""),
+                    str(raw_series.get("provider_name") or ""),
+                    str(raw_series.get("tier") or "standard"),
+                    str(raw_series.get("tier_label") or "Standard"),
+                    bool(raw_series.get("paid", False)),
+                    list(raw_series.get("points") or []),
+                )
+                for pool_id, raw_series in self.usage_history.items()
+            ]
 
-        for pool_id, raw_series in snapshot.items():
-            provider_id = str(raw_series.get("provider_id") or "")
+        for (
+            pool_id,
+            provider_id,
+            stored_provider_name,
+            tier,
+            tier_label,
+            paid,
+            raw_points,
+        ) in raw_items:
             if not provider_id:
-                continue
-            if provider_ids is not None and provider_id not in provider_ids:
                 continue
             plugin = self.plugins.get(provider_id)
             if plugin is not None and not getattr(
@@ -605,10 +631,28 @@ class PluginManager:
             )
             provider_name = (
                 getattr(meta, "name", None)
-                or str(raw_series.get("provider_name") or provider_id)
+                or stored_provider_name
+                or provider_id
             )
 
-            raw_points = raw_series.get("points") or []
+            include_series = provider_ids is None or provider_id in provider_ids
+            if not include_series:
+                # Only check whether at least one point falls in range so
+                # filter pills stay complete without copying filtered-out points.
+                has_point = any(
+                    isinstance(pt, dict)
+                    and pt.get("t") is not None
+                    and pt.get("u") is not None
+                    and (since is None or float(pt["t"]) >= since)
+                    for pt in raw_points
+                )
+                if has_point:
+                    providers_map.setdefault(
+                        provider_id,
+                        {"id": provider_id, "name": provider_name, "pinned": pinned},
+                    )
+                continue
+
             points = [
                 {
                     "timestamp": float(pt["t"]),
@@ -631,9 +675,9 @@ class PluginManager:
                     "pool_id": pool_id,
                     "provider_id": provider_id,
                     "provider_name": provider_name,
-                    "tier": str(raw_series.get("tier") or "standard"),
-                    "tier_label": str(raw_series.get("tier_label") or "Standard"),
-                    "paid": bool(raw_series.get("paid", False)),
+                    "tier": tier,
+                    "tier_label": tier_label,
+                    "paid": paid,
                     "pinned": pinned,
                     "latest_used_percent": latest["used_percent"],
                     "latest_remaining_fraction": round(

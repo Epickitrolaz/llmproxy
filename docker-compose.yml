@@ -5,6 +5,7 @@ services:
       dockerfile: Dockerfile
     image: ghcr.io/epickitrolaz/llmproxy:latest
     container_name: llmproxy
+    init: true
     ports:
       - "8000:8000"
       - "8080:8000"

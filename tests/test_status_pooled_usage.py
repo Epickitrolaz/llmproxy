@@ -396,3 +396,84 @@ def test_usage_history_records_percentage_pools_and_filters_by_provider_and_rang
         assert filtered_resp.status_code == 200
         assert filtered_resp.json()["series"] == []
         assert [p["id"] for p in filtered_resp.json()["providers"]] == ["antigravity"]
+
+
+def test_usage_history_endpoint_uses_single_pass_and_invalidates_cache(tmp_path, monkeypatch):
+    import json
+    import time as _time
+    from pathlib import Path
+    from fastapi.testclient import TestClient
+    from llmproxy.core.manager import PluginManager
+    from llmproxy.dashboard import router as dashboard_router
+    from llmproxy.main import app
+
+    pm = PluginManager(plugins_dir=tmp_path / "plugins", data_dir=tmp_path / "data")
+    monkeypatch.setattr(dashboard_router, "plugin_manager", pm)
+    dashboard_router._usage_history_cache.clear()
+
+    pools = [
+        {
+            "id": "antigravity::g1-pro-tier",
+            "provider_id": "antigravity",
+            "provider_name": "Google Antigravity",
+            "tier": "g1-pro-tier",
+            "tier_label": "Google AI Pro",
+            "paid": True,
+            "account_count": 1,
+            "used_percent": 10.0,
+            "credits": None,
+            "balances": [],
+            "windows": [{"id": "w1", "label": "5h Limit", "group": "Gemini", "usedPercent": 10.0}],
+        }
+    ]
+    now = _time.time()
+    assert pm.record_usage_pools(pools, timestamp=now - 120) == 1
+    assert pm._usage_history_version == 1
+
+    # Flush uses compact JSON without indentation bloat.
+    pm._flush_usage_history()
+    saved_text = (tmp_path / "data" / "usage_history.json").read_text(encoding="utf-8")
+    assert "\n" not in saved_text
+    assert json.loads(saved_text)["antigravity::g1-pro-tier"]["points"][0]["u"] == 10.0
+
+    # Spy on get_usage_history to confirm single pass + cache hit.
+    calls = []
+    orig_get = pm.get_usage_history
+
+    def counting_get(*args, **kwargs):
+        calls.append((args, kwargs))
+        return orig_get(*args, **kwargs)
+
+    monkeypatch.setattr(pm, "get_usage_history", counting_get)
+
+    with TestClient(app, headers={"X-Admin-Token": "test-admin-token"}) as client:
+        r1 = client.get("/api/usage/history", params={"range": "all"})
+        assert r1.status_code == 200
+        assert r1.headers["content-type"].startswith("application/json")
+        assert len(calls) == 1
+        assert [pt["used_percent"] for pt in r1.json()["series"][0]["points"]] == [10.0]
+
+        # Repeat request hits cache without calling get_usage_history again.
+        r2 = client.get("/api/usage/history", params={"range": "all"})
+        assert r2.status_code == 200
+        assert len(calls) == 1
+
+        # New point bumps _usage_history_version and invalidates the cache.
+        pools[0]["used_percent"] = 25.0
+        assert pm.record_usage_pools(pools, timestamp=now - 60) == 1
+        assert pm._usage_history_version == 2
+        r3 = client.get("/api/usage/history", params={"range": "all"})
+        assert r3.status_code == 200
+        assert len(calls) == 2
+        assert [pt["used_percent"] for pt in r3.json()["series"][0]["points"]] == [10.0, 25.0]
+
+        # Plugin config change invalidates cache immediately.
+        pm.configs["antigravity"] = {"enabled": False}
+        r4 = client.get("/api/usage/history", params={"range": "all"})
+        assert r4.status_code == 200
+        assert len(calls) == 3
+        assert r4.json()["series"] == []
+
+    # Verify docker-compose enables init to reap orphaned healthcheck subprocesses.
+    compose_text = Path("docker-compose.yml").read_text(encoding="utf-8")
+    assert "init: true" in compose_text

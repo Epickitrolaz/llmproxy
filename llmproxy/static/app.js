@@ -3170,7 +3170,7 @@ curl -X POST ${baseUrl}/chat/completions \\
   // TAB 5: STATUS (RENAMED FROM REQUEST LOGS)
   // =========================================================================
 
-  async function fetchStatusData(fetchFreshQuota = true) {
+  async function fetchStatusData(fetchFreshQuota = true, forceHistory = true) {
     await Promise.allSettled([
       fetchPlugins(),
       fetchAccounts(),
@@ -3180,10 +3180,10 @@ curl -X POST ${baseUrl}/chat/completions \\
     renderStatusProviderTabs();
     renderLogsTable();
     if (state.statusView === "graph") {
-      await fetchUsageHistory(false);
+      await fetchUsageHistory(false, { force: forceHistory });
       renderGraphView();
-    } else if (fetchFreshQuota) {
-      fetchUsageHistory(false).catch(() => {});
+    } else if (fetchFreshQuota && forceHistory) {
+      fetchUsageHistory(false, { force: false }).catch(() => {});
     }
   }
 
@@ -3863,19 +3863,48 @@ curl -X POST ${baseUrl}/chat/completions \\
     "30d": 30 * 24 * 3600 * 1000,
   };
 
-  async function fetchUsageHistory(refresh = false) {
-    try {
-      const qs = new URLSearchParams({
-        range: state.graphRange || "all",
-        refresh: refresh ? "1" : "0",
-      });
-      const res = await api(`/api/usage/history?${qs.toString()}`);
-      if (res && Array.isArray(res.series)) {
-        state.usageHistory = res;
-      }
-    } catch (err) {
-      console.error("Failed to load usage history", err);
+  const USAGE_HISTORY_MIN_INTERVAL_MS = 60 * 1000;
+
+  async function fetchUsageHistory(refresh = false, { force = false } = {}) {
+    const range = state.graphRange || "all";
+    const now = Date.now();
+    if (
+      !refresh &&
+      !force &&
+      state.usageHistory &&
+      state._usageHistoryRange === range &&
+      state._usageHistoryFetchedAt &&
+      now - state._usageHistoryFetchedAt < USAGE_HISTORY_MIN_INTERVAL_MS
+    ) {
+      return;
     }
+    if (state._usageHistoryInFlight && state._usageHistoryInFlightRange === range && !refresh) {
+      return state._usageHistoryInFlight;
+    }
+    const qs = new URLSearchParams({
+      range,
+      refresh: refresh ? "1" : "0",
+    });
+    const req = (async () => {
+      try {
+        const res = await api(`/api/usage/history?${qs.toString()}`);
+        if (res && Array.isArray(res.series)) {
+          state.usageHistory = res;
+          state._usageHistoryRange = range;
+          state._usageHistoryFetchedAt = Date.now();
+        }
+      } catch (err) {
+        console.error("Failed to load usage history", err);
+      } finally {
+        if (state._usageHistoryInFlight === req) {
+          state._usageHistoryInFlight = null;
+          state._usageHistoryInFlightRange = null;
+        }
+      }
+    })();
+    state._usageHistoryInFlight = req;
+    state._usageHistoryInFlightRange = range;
+    return req;
   }
 
   function isPercentageUsagePool(pool) {
@@ -4629,7 +4658,7 @@ curl -X POST ${baseUrl}/chat/completions \\
         if (state.autoRefreshInterval) clearInterval(state.autoRefreshInterval);
         state.autoRefreshInterval = setInterval(() => {
           if (state.currentTab === "status" || state.currentTab === "logs") {
-            fetchStatusData(true);
+            fetchStatusData(true, false);
           }
         }, 3000);
       } else if (state.autoRefreshInterval) {
