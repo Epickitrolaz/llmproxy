@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from llmproxy.core.interface import BasePlugin
@@ -2061,6 +2061,41 @@ _USAGE_HISTORY_RANGES: Dict[str, Optional[float]] = {
     "30d": 30 * 86400.0,
     "all": None,
 }
+_USAGE_HISTORY_CACHE_MAX_ENTRIES = 16
+_USAGE_HISTORY_WINDOW_TTL_SEC = 15.0
+_usage_history_cache: Dict[tuple, tuple[float, bytes]] = {}
+
+
+def _usage_history_config_signature() -> tuple:
+    """Return a lightweight signature of plugin flags that affect usage history output."""
+    items = []
+    for pid in sorted(set(plugin_manager.plugins.keys()) | set(plugin_manager.configs.keys())):
+        plugin = plugin_manager.plugins.get(pid)
+        meta = getattr(plugin, "metadata", None)
+        cfg = plugin_manager.configs.get(pid) or {}
+        if not isinstance(cfg, dict):
+            cfg = {}
+        enabled = cfg.get("enabled") if cfg.get("enabled") is not None else getattr(meta, "enabled", True)
+        pinned = cfg.get("pinned") if cfg.get("pinned") is not None else getattr(meta, "pinned", False)
+        metered = bool(getattr(meta, "supports_usage_meter", False)) if plugin is not None else True
+        name = getattr(meta, "name", None) or ""
+        items.append((pid, bool(enabled), bool(pinned), metered, name))
+    return tuple(items)
+
+
+def _build_usage_history_json(
+    range_key: str,
+    since: Optional[float],
+    provider_filter: Optional[set[str]],
+) -> bytes:
+    """Compute and serialize the usage history payload in a single pass."""
+    payload = plugin_manager.get_usage_history(since=since, provider_ids=provider_filter)
+    body = {
+        "range": range_key,
+        "series": payload["series"],
+        "providers": payload["providers"],
+    }
+    return json.dumps(body, separators=(",", ":")).encode("utf-8")
 
 
 @router.get("/usage/history")
@@ -2085,22 +2120,43 @@ async def get_usage_history(
     if range_key not in _USAGE_HISTORY_RANGES:
         range_key = "all"
     window_sec = _USAGE_HISTORY_RANGES[range_key]
-    since = (time.time() - window_sec) if window_sec is not None else None
 
     provider_filter: Optional[set[str]] = None
+    providers_key: tuple = ()
     if providers:
         selected = {item.strip() for item in providers.split(",") if item.strip()}
         if selected:
             provider_filter = selected
+            providers_key = tuple(sorted(selected))
 
-    payload = plugin_manager.get_usage_history(since=since, provider_ids=provider_filter)
-    # Always return the full list of metered providers with history so filter pills stay selectable.
-    all_providers_payload = plugin_manager.get_usage_history(since=since, provider_ids=None)
-    return {
-        "range": range_key,
-        "series": payload["series"],
-        "providers": all_providers_payload["providers"],
-    }
+    version = int(getattr(plugin_manager, "_usage_history_version", 0))
+    cache_key = (
+        id(plugin_manager),
+        version,
+        _usage_history_config_signature(),
+        range_key,
+        providers_key,
+    )
+    now = time.monotonic()
+    if not refresh:
+        cached = _usage_history_cache.get(cache_key)
+        if cached is not None:
+            cached_at, cached_body = cached
+            if window_sec is None or (now - cached_at) < _USAGE_HISTORY_WINDOW_TTL_SEC:
+                return Response(content=cached_body, media_type="application/json")
+
+    since = (time.time() - window_sec) if window_sec is not None else None
+    body_bytes = await asyncio.to_thread(
+        _build_usage_history_json,
+        range_key,
+        since,
+        provider_filter,
+    )
+
+    if len(_usage_history_cache) >= _USAGE_HISTORY_CACHE_MAX_ENTRIES:
+        _usage_history_cache.clear()
+    _usage_history_cache[cache_key] = (now, body_bytes)
+    return Response(content=body_bytes, media_type="application/json")
 
 
 # =========================================================================
