@@ -18,6 +18,7 @@ from llmproxy.core.manager import (
     split_reasoning_suffix,
 )
 from llmproxy.core.multimodal import (
+    drop_empty_assistant_messages,
     estimate_content_tokens,
     is_image_part,
     messages_have_images,
@@ -801,6 +802,7 @@ async def chat_completions(request: ChatCompletionRequest, http_request: Request
     start_time = time.time()
     for message in request.messages:
         normalize_message_content(message)
+    request.messages, _ = drop_empty_assistant_messages(request.messages)
     prompt_tokens = _calc_prompt_tokens(request.messages, tools=request.tools)
     log_model = request.model
 
@@ -1355,6 +1357,7 @@ async def create_response(request: ResponsesRequest, http_request: Request):
     chat_req = responses_request_to_chat_request(request)
     for message in chat_req.messages:
         normalize_message_content(message)
+    chat_req.messages, _ = drop_empty_assistant_messages(chat_req.messages)
     prompt_tokens = _calc_prompt_tokens(chat_req.messages, tools=chat_req.tools)
 
     # Built-in simulation model support

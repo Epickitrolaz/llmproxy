@@ -255,6 +255,91 @@ def normalize_message_content(message: Any) -> Any:
     return message
 
 
+# Assistant fields that make an otherwise empty turn meaningful to an upstream.
+# Some gateways (for example NanoGPT) reject assistant messages that have none
+# of content, tool calls, or reasoning with ``invalid_assistant_message``.
+_ASSISTANT_PAYLOAD_KEYS = (
+    "tool_calls",
+    "function_call",
+    "reasoning_content",
+    "reasoning",
+    "reasoning_details",
+    "thinking",
+    "analysis",
+    "thought",
+)
+
+
+def _content_is_blank(content: Any) -> bool:
+    """Return True when ``content`` carries no text or non-text parts."""
+    if content is None:
+        return True
+    if isinstance(content, str):
+        return not content.strip()
+    if isinstance(content, list):
+        for part in content:
+            if isinstance(part, str):
+                if part.strip():
+                    return False
+            elif isinstance(part, dict):
+                ptype = _part_type(part)
+                if ptype in TEXT_PART_TYPES:
+                    if str(part.get("text") or "").strip():
+                        return False
+                else:
+                    # Image/file/unknown parts are real payload; keep the turn.
+                    return False
+            else:
+                return False
+        return True
+    if isinstance(content, dict):
+        return not content
+    return False
+
+
+def _assistant_has_payload(message: Any) -> bool:
+    if isinstance(message, dict):
+        return any(message.get(key) for key in _ASSISTANT_PAYLOAD_KEYS)
+    extras = getattr(message, "model_extra", None) or {}
+    for key in _ASSISTANT_PAYLOAD_KEYS:
+        if getattr(message, key, None):
+            return True
+        if extras.get(key):
+            return True
+    return False
+
+
+def drop_empty_assistant_messages(messages: Sequence[Any]) -> Tuple[List[Any], int]:
+    """Remove assistant turns with no content, tool calls, or reasoning.
+
+    Some clients keep an empty assistant message in their history after a
+    model call returns no text (for example, a zero-token completion). Strict
+    upstreams reject the whole conversation with ``invalid_request_error``.
+    Dropping only those no-op turns lets the session continue without changing
+    the meaning of any other message.
+
+    Returns ``(cleaned_messages, removed_count)``. If every message is an empty
+    assistant turn the original list is returned unchanged so the upstream can
+    still produce its normal validation error.
+    """
+    cleaned: List[Any] = []
+    removed = 0
+    for message in messages:
+        if isinstance(message, dict):
+            role = message.get("role")
+            content = message.get("content")
+        else:
+            role = getattr(message, "role", None)
+            content = getattr(message, "content", None)
+        if role == "assistant" and not _assistant_has_payload(message) and _content_is_blank(content):
+            removed += 1
+            continue
+        cleaned.append(message)
+    if not cleaned and messages:
+        return list(messages), 0
+    return cleaned, removed
+
+
 def content_text(content: Any) -> str:
     """Flatten string or list content to text, ignoring images."""
     if content is None:

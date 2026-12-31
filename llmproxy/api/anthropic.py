@@ -39,7 +39,7 @@ from llmproxy.api.router import (
     _sse_headers,
     _usage_cache_tokens,
 )
-from llmproxy.core.multimodal import normalize_message_content
+from llmproxy.core.multimodal import drop_empty_assistant_messages, normalize_message_content
 from llmproxy.schemas import (
     ChatCompletionChunk,
     ChatCompletionRequest,
@@ -673,6 +673,7 @@ async def anthropic_messages(http_request: Request):
 
     for message in chat_req.messages:
         normalize_message_content(message)
+    chat_req.messages, _ = drop_empty_assistant_messages(chat_req.messages)
     prompt_tokens = _calc_prompt_tokens(chat_req.messages, tools=chat_req.tools)
     log_model = chat_req.model
 
@@ -816,5 +817,6 @@ async def anthropic_count_tokens(http_request: Request):
 
     for message in chat_req.messages:
         normalize_message_content(message)
+    chat_req.messages, _ = drop_empty_assistant_messages(chat_req.messages)
     tokens = _calc_prompt_tokens(chat_req.messages, tools=chat_req.tools)
     return {"input_tokens": max(1, tokens)}

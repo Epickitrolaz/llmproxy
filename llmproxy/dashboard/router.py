@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 
 from llmproxy.core.interface import BasePlugin
 from llmproxy.core.manager import plugin_manager
-from llmproxy.core.multimodal import normalize_message_content
+from llmproxy.core.multimodal import drop_empty_assistant_messages, normalize_message_content
 from llmproxy.core.security import redact_account, redact_api_key, require_admin, sanitize_ssl_env
 from llmproxy.core.usage import build_usage_pools, stored_usage_limits
 from llmproxy.dashboard.loader import (
@@ -2375,6 +2375,7 @@ async def test_chat(req: TestChatRequest):
 
     for message in messages:
         normalize_message_content(message)
+    messages, _ = drop_empty_assistant_messages(messages)
 
     chat_request = ChatCompletionRequest(
         model=req.model,
